@@ -1,0 +1,22 @@
+# build outputs
+/build*/
+/cmake-build-*/
+
+# python
+/.venv/
+__pycache__/
+*.pyc
+
+# models / large artifacts (downloaded or converted locally)
+/models/
+*.gguf
+*.safetensors
+
+# reference dumps produced by scripts/dump_reference.py
+/ref/
+/tmp/
+
+# editors / OS
+.DS_Store
+.vscode/
+.idea/
