@@ -6,6 +6,7 @@
 #include "t2-audio.h"
 #include "t2-mel.h"
 #include "t2-unicode.h"
+#include "t2-vad.h"
 
 #include <cmath>
 #include <cstdio>
@@ -122,7 +123,34 @@ static void test_word_boundaries() {
     CHECK(out[1].first == 25 && out[1].second == 40);
 }
 
+static void test_vad() {
+    // 1 s of low noise, 1 s of a loud tone, 1 s of low noise
+    const int sr = 16000;
+    std::vector<float> x(3 * sr);
+    uint32_t seed = 1;
+    for (size_t i = 0; i < x.size(); ++i) {
+        seed = seed * 1664525u + 1013904223u;
+        x[i] = 0.001f * ((seed >> 9) / 4194304.0f - 1.0f);
+        if (i >= (size_t) sr && i < (size_t) 2 * sr) {
+            x[i] += 0.3f * std::sin(2.0 * M_PI * 440.0 * i / sr);
+        }
+    }
+    t2_vad vad;
+    vad.reset();
+    vad.push(x.data(), 7000); // in pieces
+    vad.push(x.data() + 7000, (int64_t) x.size() - 7000);
+    CHECK(vad.n_frames() == 150);
+    CHECK(!vad.any_speech(5, 45));
+    CHECK(vad.any_speech(55, 95));
+    CHECK(vad.is_speech(75));
+    CHECK(!vad.is_speech(140));
+    CHECK(vad.silence_before(150, 0) >= 30);
+    vad.forget_before(100);
+    CHECK(vad.n_frames() == 150 && !vad.is_speech(75));
+}
+
 int main() {
+    test_vad();
     test_torch_randn();
     test_unicode();
     test_ctc_align();

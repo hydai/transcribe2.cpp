@@ -233,8 +233,15 @@ Metal 上的 F32 權重仍有約 1e-3 的相對誤差：ggml-metal 的矩陣乘�
 
 2B 在 Metal 上每段 35 s 的 encoder 約 82 ms（約 20 TFLOPS，使用 Metal tensor API），decoder 每步約 1.8 ms。
 
-### 4.4 尚未實作 / 可再改進
+### 4.4 後續加入
 
-* beam search（官方預設為 greedy；時間戳也只支援 greedy）。
-* 串流辨識（模型本身不支援原生串流；可在外部以 VAD 切段後呼叫）。
+* **beam search**：官方 transformers 透過通用的 `generate(num_beams=N)` 支援（預設 greedy）。已移植
+  `GenerationMixin._beam_search`，輸出與 transformers 逐字相同；同一段的各 beam 佔用連續的 decoder slot，
+  每步以 `get_rows` 重排 self-attention cache。
+* **串流辨識**：見 [streaming.md](streaming.md)。
+* **Makefile**：`make` / `make models` / `make run` / `make stream` / `make test`。
+
+### 4.5 可再改進
+
 * encoder 多段批次計算、decoder 的 graph 重用以進一步降低 GPU kernel 啟動開銷。
+* 串流：以 cross-attention（AlignAtt）或 CTC 機率做更早的確認；可選的 Silero VAD。

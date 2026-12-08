@@ -15,18 +15,22 @@ struct t2_vocab;
 struct t2_align_word {
     std::string          text;
     std::vector<int32_t> labels;
+    bool                 space_before = true; // a space separates it from the previous word in the text
 };
 
 struct t2_timed_word {
     std::string text;
     double      t0 = 0.0; // seconds, relative to the start of the aligned audio
     double      t1 = 0.0;
+    bool        space_before = true;
 };
 
 // The words of `text` with their CTC labels. Chinese / Japanese (or, with an unknown language,
 // text mostly in Chinese characters or kana) are timed token by token, other languages word by word.
+// merge_bytes: (not in transformers) consecutive byte-fallback tokens of Chinese / Japanese text form one
+// word with the decoded character, instead of one "\uFFFD" word per byte without a CTC label
 std::vector<t2_align_word> t2_alignment_targets(const t2_vocab & vocab, const std::string & text,
-                                                const std::string & language);
+                                                const std::string & language, bool merge_bytes = false);
 
 // torchaudio.functional.forced_align (CTC Viterbi) on log-probabilities [T][C]; returns the label of
 // every frame (blank included), or false if the targets do not fit in T frames.

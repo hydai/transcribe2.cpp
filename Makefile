@@ -57,7 +57,7 @@ LANG_ARG := $(if $(filter auto,$(L)),,-l $(L))
 CLI_GPU  := $(if $(filter cpu,$(GPU)),-ng,)
 
 .PHONY: all help info submodules configure build models model download convert quantize \
-        run bench test test-unit test-samples clean distclean FORCE
+        run stream bench test test-unit test-samples clean distclean FORCE
 
 all: build
 
@@ -67,6 +67,8 @@ help:
 	@echo "  make                       build everything (GPU=$(GPU))"
 	@echo "  make models                download + convert + quantize a model (MODEL=$(MODEL) QUANT=$(QUANT))"
 	@echo "  make run FILE=a.wav        transcribe a file with that model (L=$(L), ARGS='-wt -osrt' ...)"
+	@echo "  make stream                live transcription from the microphone (L=en recommended)"
+	@echo "  make stream FILE=a.wav     streaming transcription of a file, paced in real time"
 	@echo "  make test                  unit tests + the reference clips of the checkpoint"
 	@echo "  make bench [FILE=a.wav]    benchmark"
 	@echo "  make clean / distclean     remove the build / also the converted models"
@@ -91,7 +93,8 @@ info:
 FLAGS_STAMP := $(BUILD_DIR)/.make-cmake-flags
 
 submodules:
-	@if [ ! -f ggml/CMakeLists.txt ] || [ ! -f third_party/utf8proc/utf8proc.c ]; then \
+	@if [ ! -f ggml/CMakeLists.txt ] || [ ! -f third_party/utf8proc/utf8proc.c ] || \
+	    [ ! -f third_party/miniaudio/miniaudio.c ]; then \
 		echo "fetching git submodules"; git submodule update --init --recursive; fi
 
 $(FLAGS_STAMP): FORCE
@@ -142,6 +145,9 @@ quantize: $(GGUF)
 run: build $(GGUF)
 	@if [ -z "$(FILE)" ]; then echo "usage: make run FILE=audio.wav [L=en] [ARGS='-wt -osrt']"; exit 1; fi
 	$(BIN)/transcribe2-cli -m $(GGUF) $(LANG_ARG) $(CLI_GPU) $(ARGS) "$(FILE)"
+
+stream: build $(GGUF)
+	$(BIN)/transcribe2-stream -m $(GGUF) $(LANG_ARG) $(CLI_GPU) $(ARGS) $(if $(FILE),"$(FILE)",)
 
 bench: build $(GGUF)
 	@f="$(FILE)"; if [ -z "$$f" ]; then f=$$(ls $(HF_DIR)/tests/audio/*.wav | head -1); fi; \

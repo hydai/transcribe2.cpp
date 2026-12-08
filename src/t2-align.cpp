@@ -16,12 +16,32 @@ static const std::string k_word_start = "\xE2\x96\x81"; // "▁"
 // targets
 // ===========================================================================
 
-static std::vector<std::string> split_words(const t2_vocab & vocab, const std::string & text, bool no_space) {
+static std::vector<std::string> split_words(const t2_vocab & vocab, const std::string & text, bool no_space,
+                                            std::vector<bool> * space_before = nullptr, bool merge_bytes = false) {
     std::vector<std::string> pieces;
     if (no_space) {
+        std::vector<std::string> group; // consecutive byte-fallback pieces
+        auto flush = [&]() {
+            if (group.empty()) {
+                return;
+            }
+            std::string joined;
+            for (const auto & g : group) {
+                joined += g;
+            }
+            pieces.push_back(joined); // decoded together below
+            group.clear();
+        };
         for (int32_t id : vocab.tokenize(text)) {
-            pieces.push_back(vocab.main.tokens[id]);
+            const std::string & piece = vocab.main.tokens[id];
+            if (merge_bytes && t2_vocab::is_byte_piece(piece)) {
+                group.push_back(piece);
+                continue;
+            }
+            flush();
+            pieces.push_back(piece);
         }
+        flush();
     } else {
         // Metaspace(split=True, prepend_scheme="never") on the normalized text: cut before every "▁"
         const std::string norm = vocab.normalize_main(text);
@@ -41,18 +61,33 @@ static std::vector<std::string> split_words(const t2_vocab & vocab, const std::s
     std::vector<std::string> words;
     words.reserve(pieces.size());
     for (const auto & p : pieces) {
-        words.push_back(vocab.piece_to_string(p));
+        if (merge_bytes && p.size() > 6 && t2_vocab::is_byte_piece(p.substr(0, 6))) {
+            std::vector<std::string> bytes;
+            for (size_t i = 0; i + 6 <= p.size(); i += 6) {
+                bytes.push_back(p.substr(i, 6));
+            }
+            words.push_back(vocab.pieces_to_string(bytes));
+        } else {
+            words.push_back(vocab.piece_to_string(p));
+        }
+        if (space_before) {
+            space_before->push_back(p.compare(0, k_word_start.size(), k_word_start) == 0);
+        }
     }
     return words;
 }
 
 std::vector<t2_align_word> t2_alignment_targets(const t2_vocab & vocab, const std::string & text,
-                                                const std::string & language) {
+                                                const std::string & language, bool merge_bytes) {
     const bool no_space = language == "zh" || language == "ja" || (language.empty() && t2_is_cj_script(text));
     std::vector<t2_align_word> out;
-    for (const auto & w : split_words(vocab, text, no_space)) {
+    std::vector<bool> space_before;
+    const auto words = split_words(vocab, text, no_space, &space_before, merge_bytes);
+    for (size_t i = 0; i < words.size(); ++i) {
+        const std::string & w = words[i];
         t2_align_word aw;
         aw.text = w;
+        aw.space_before = space_before[i];
         for (int32_t id : vocab.encode_align(t2_nfkc_casefold(w))) {
             if (id != vocab.blank_id) {
                 aw.labels.push_back(id);
@@ -284,6 +319,7 @@ struct word_span {
     std::string text;
     int         start; // spectrogram frames
     int         end;
+    bool        space_before;
 };
 
 static int count_repeats(const std::vector<int32_t> & labels) {
@@ -324,13 +360,13 @@ static void time_words(const t2_align_params & p, const std::vector<t2_align_wor
         if (li + w.labels.size() > label_spans.size()) {
             break;
         }
-        spans.push_back({ w.text, label_spans[li].first, label_spans[li + w.labels.size() - 1].second });
+        spans.push_back({ w.text, label_spans[li].first, label_spans[li + w.labels.size() - 1].second, w.space_before });
         li += w.labels.size();
     }
     const double hop = p.hop_s;
     auto ctc_times = [&]() {
         for (const auto & w : spans) {
-            timed.push_back({ w.text, w.start * hop, std::min(w.end, n_mel) * hop });
+            timed.push_back({ w.text, w.start * hop, std::min(w.end, n_mel) * hop, w.space_before });
         }
     };
     if (!bnd || n_mel <= 0) {
@@ -363,7 +399,7 @@ static void time_words(const t2_align_params & p, const std::vector<t2_align_wor
         return;
     }
     for (size_t i = 0; i < spans.size(); ++i) {
-        timed.push_back({ spans[i].text, bounds[i].first * hop, bounds[i].second * hop });
+        timed.push_back({ spans[i].text, bounds[i].first * hop, bounds[i].second * hop, spans[i].space_before });
     }
 }
 

@@ -9,6 +9,8 @@
 - 字詞時間戳：CTC 頭（80 ms）或 CTC + word boundary 頭（10 ms）
 - 強制對齊（forced alignment）：給定文字，對任意長度的音訊標出每個字的時間
 - 長音訊自動切段（與 transformers 相同的能量切點），多段平行解碼
+- **即時串流辨識**（麥克風 / 檔案 / stdin）：LocalAgreement + 模型自帶時間戳，平均確認延遲約 1 秒（見 [docs/streaming.md](docs/streaming.md)）
+- greedy（官方預設）或 beam search，兩者都與 transformers 逐字相同
 - CPU（NEON / AVX、Apple Accelerate）、Metal、CUDA、Vulkan …（ggml 支援的後端）
 - F32 / F16 / BF16 / Q8_0 / Q6_K / Q5_K / Q4_K … 量化
 - C API（`include/transcribe2.h`）、命令列工具、輸出 txt / json / srt / vtt
@@ -45,7 +47,7 @@ cmake --build build -j
 ```
 
 其他後端沿用 ggml 的 CMake 選項，例如 `-DGGML_CUDA=ON`、`-DGGML_VULKAN=ON`。
-產生的執行檔在 `build/bin/`：`transcribe2-cli`、`transcribe2-convert`、`transcribe2-quantize`、`transcribe2-bench`、`transcribe2-simple`。
+產生的執行檔在 `build/bin/`：`transcribe2-cli`、`transcribe2-stream`、`transcribe2-convert`、`transcribe2-quantize`、`transcribe2-bench`、`transcribe2-simple`。
 
 ## 模型轉檔
 
@@ -106,6 +108,20 @@ WAV（8/16/24/32-bit PCM、float、多聲道、任意取樣率）由內建讀取
 | `-bs N`、`--length-penalty F` | beam search（預設 1 = greedy，與官方預設相同） |
 | `-ng`、`-t N`、`-b N`、`-nfa` | 只用 CPU、CPU 執行緒數、平行解碼段數（預設 8）、關閉 flash attention |
 
+### 即時串流
+
+```bash
+make stream L=en                                  # 麥克風（Ctrl+C 結束）
+make stream FILE=talk.wav L=en                    # 把檔案依實際時間「播放」並串流辨識
+./build/bin/transcribe2-stream -m model.gguf -l en --json        # JSON 事件，方便串接
+ffmpeg -i in.mp4 -f s16le -ac 1 -ar 16000 - | ./build/bin/transcribe2-stream -m model.gguf -l en -
+```
+
+已確認的文字正常顯示，尚未確認的部分以灰色即時更新；停頓超過 0.8 秒自動斷句換行。
+可調整 `--step`（更新間隔）、`--guard`、`--endpoint`、`--agreement` 等，取捨延遲與穩定度。
+設計與各框架（whisper.cpp、whisper_streaming、SimulStreaming、sherpa-onnx、WhisperLive…）的比較見
+[docs/streaming.md](docs/streaming.md)。
+
 ### C API
 
 ```c
@@ -128,7 +144,22 @@ t2_free_audio(pcm);
 t2_free(ctx);
 ```
 
-完整範例：[examples/simple.c](examples/simple.c)、[tools/cli/main.cpp](tools/cli/main.cpp)。
+串流 API：
+
+```c
+struct t2_stream_params sp = t2_stream_default_params();
+sp.language = "en";
+struct t2_stream * st = t2_stream_init(ctx, sp);
+while (capturing) {
+    t2_stream_feed(st, chunk, n_chunk);               // 任意長度的 16 kHz 音訊
+    printf("%s", t2_stream_get_new_text(st));         // 新確認的文字
+    show_gray(t2_stream_get_partial(st));             // 暫定文字
+}
+t2_stream_finish(st);
+t2_stream_free(st);
+```
+
+完整範例：[examples/simple.c](examples/simple.c)、[tools/cli/main.cpp](tools/cli/main.cpp)、[tools/stream/stream.cpp](tools/stream/stream.cpp)。
 
 ## 效能
 
@@ -184,10 +215,12 @@ src/
   t2-tokenizer.*        BPE（byte fallback）、SentencePiece charsmap 正規化
   t2-align.*            CTC forced alignment、word boundary 動態規劃、跨段對齊
   t2-unicode.*          NFKC / casefold / Unicode 類別 / grapheme（utf8proc）
-tools/                  cli、convert（HF → GGUF）、quantize、bench
+  t2-stream.cpp         串流辨識（LocalAgreement、強制前綴、裁切、斷句）
+  t2-vad.*              能量 VAD（自適應雜訊底線）
+tools/                  cli、stream、convert（HF → GGUF）、quantize、bench
 scripts/                轉檔與驗證工具
 tests/                  單元測試（ctest）
-third_party/utf8proc    子模組
+third_party/            子模組：utf8proc、miniaudio（麥克風）
 ggml/                   子模組
 ```
 
@@ -195,5 +228,6 @@ ggml/                   子模組
 
 本專案以 [Apache License 2.0](LICENSE) 授權。
 
-第三方元件：[ggml](https://github.com/ggml-org/ggml)（MIT）、[utf8proc](https://github.com/JuliaStrings/utf8proc)（MIT，Unicode 資料表依 Unicode License）。
+第三方元件：[ggml](https://github.com/ggml-org/ggml)（MIT）、[utf8proc](https://github.com/JuliaStrings/utf8proc)（MIT，Unicode 資料表依 Unicode License）、
+[miniaudio](https://github.com/mackron/miniaudio)（Public Domain / MIT-0）。
 Cohere Transcribe 2 的模型權重由 Cohere 以 Apache 2.0 釋出。

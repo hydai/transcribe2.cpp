@@ -131,6 +131,69 @@ T2_API int          t2_full_n_unaligned_words(struct t2_context * ctx);
 T2_API const char * t2_full_get_unaligned_word_text(struct t2_context * ctx, int i);
 T2_API const char * t2_full_get_alignment_error(struct t2_context * ctx); // NULL if none
 
+// ---- streaming (real-time) transcription ----
+//
+// Cohere Transcribe 2 is an offline model; streaming re-transcribes a sliding audio buffer
+// (<= 30 s) every `step_ms` of new audio and emits the words two consecutive hypotheses agree on
+// (LocalAgreement-2), using the model's own word timestamps to trim the buffer between words.
+// Committed words are forced as decoder prefix in the next updates. See docs/streaming.md.
+//
+//     struct t2_stream * st = t2_stream_init(ctx, t2_stream_default_params());
+//     while (capturing) {
+//         t2_stream_feed(st, pcm, n);                            // 16 kHz mono, any chunk size
+//         printf("%s", t2_stream_get_new_text(st));              // newly committed (final) text
+//         show(t2_stream_get_partial(st));                       // current unconfirmed tail
+//     }
+//     t2_stream_finish(st);                                      // commit what is left
+//     t2_stream_free(st);
+
+struct t2_stream;
+
+struct t2_stream_params {
+    const char *            language;        // ISO 639-1 code or NULL / "auto"
+    enum t2_transcript_mode transcript_mode;
+    int                     step_ms;         // run an update after this much new audio (500)
+    int                     guard_ms;        // never commit a word ending this close to the buffer end (200)
+    int                     endpoint_ms;     // a pause this long after the last word ends the utterance (800)
+    int                     trim_ms;         // trim the buffer at a committed sentence / pause beyond this (15000)
+    int                     max_buffer_ms;   // hard limit of the buffer (30000; the model takes <= 35 s)
+    int                     agreement;       // LocalAgreement-n: hypotheses that must agree to commit (2)
+    bool                    force_prefix;    // decode the committed words in the buffer as a forced prefix (true)
+    bool                    vad;             // energy VAD to skip silence and end utterances (true)
+    float                   vad_snr_db;      // VAD: speech is this much above the noise floor (10)
+    enum t2_timestamps      timestamps;      // word times: T2_TIMESTAMPS_BOUNDARY (10 ms) or _CTC (80 ms)
+    bool                    dither;          // feature-extractor dither (true)
+};
+
+T2_API struct t2_stream_params t2_stream_default_params(void);
+
+T2_API struct t2_stream * t2_stream_init(struct t2_context * ctx, struct t2_stream_params params);
+T2_API void               t2_stream_free(struct t2_stream * st);
+
+// Append audio; runs an update when step_ms of new audio has accumulated.
+// Returns 1 if an update ran, 0 if not, < 0 on error.
+T2_API int t2_stream_feed(struct t2_stream * st, const float * samples, int n_samples);
+// Run an update now (returns 1 if the model ran, 0 if skipped, < 0 on error).
+T2_API int t2_stream_update(struct t2_stream * st);
+// End of input: transcribe what is left and commit everything. Returns 0 on success.
+T2_API int t2_stream_finish(struct t2_stream * st);
+// Drop the audio and the pending hypothesis (the committed text is kept).
+T2_API void t2_stream_reset(struct t2_stream * st);
+
+T2_API const char * t2_stream_get_text(struct t2_stream * st);     // all committed text (utterances on separate lines)
+T2_API const char * t2_stream_get_new_text(struct t2_stream * st); // text committed by the last feed / update / finish
+T2_API const char * t2_stream_get_partial(struct t2_stream * st);  // unconfirmed text after the committed text
+T2_API bool         t2_stream_is_endpoint(struct t2_stream * st);  // the last update ended an utterance
+T2_API double       t2_stream_get_time(struct t2_stream * st);     // seconds of audio fed so far
+
+// committed words with absolute times (seconds since the first sample fed)
+T2_API int          t2_stream_n_words(struct t2_stream * st);
+T2_API const char * t2_stream_get_word_text(struct t2_stream * st, int i);
+T2_API double       t2_stream_get_word_t0(struct t2_stream * st, int i);
+T2_API double       t2_stream_get_word_t1(struct t2_stream * st, int i);
+T2_API double       t2_stream_get_word_commit_time(struct t2_stream * st, int i); // stream time when committed
+T2_API int          t2_stream_n_new_words(struct t2_stream * st);  // words committed by the last call
+
 // ---- model info / misc ----
 
 T2_API int          t2_n_vocab(struct t2_context * ctx);

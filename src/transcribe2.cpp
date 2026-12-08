@@ -2,6 +2,7 @@
 // Copyright 2026 The transcribe2.cpp Authors
 #include "transcribe2.h"
 
+#include "t2-context.h"
 #include "t2-align.h"
 #include "t2-audio.h"
 #include "t2-common.h"
@@ -20,35 +21,6 @@
 #include <cstring>
 #include <string>
 #include <vector>
-
-struct t2_segment {
-    std::string          text;
-    double               t0 = 0.0;
-    double               t1 = 0.0;
-    std::vector<int32_t> tokens; // generated tokens (no prompt, no eos)
-};
-
-struct t2_context {
-    t2_context_params cparams;
-    t2_model          model;
-    t2_vocab          vocab;
-    t2_runtime        rt;
-
-    // results of the last run
-    std::string                text;
-    std::vector<t2_segment>    segments;
-    std::vector<t2_timed_word> words;
-    std::vector<std::string>   unaligned;
-    std::string                align_error;
-    bool                       has_align_error = false;
-
-    // timings
-    int64_t t_load_us = 0;
-    int64_t t_mel_us  = 0;
-    int64_t t_full_us = 0;
-    int     n_full    = 0;
-    double  audio_s   = 0.0;
-};
 
 // ---------------------------------------------------------------------------
 // params
@@ -112,17 +84,17 @@ void t2_free(struct t2_context * ctx) {
 // transcription
 // ---------------------------------------------------------------------------
 
-static bool is_auto_language(const char * lang) {
+bool t2_is_auto_language(const char * lang) {
     return lang == nullptr || lang[0] == '\0' || strcmp(lang, "auto") == 0 || strcmp(lang, "none") == 0;
 }
 
-static bool build_prompt(t2_context * ctx, const t2_full_params & params, std::vector<int32_t> & prompt,
-                         std::string & language) {
+bool t2_build_prompt(t2_context * ctx, const char * lang, enum t2_transcript_mode mode, std::vector<int32_t> & prompt,
+                     std::string & language) {
     const auto & vocab = ctx->vocab;
     language.clear();
     std::string lang_tok = "<|unklang|>";
-    if (!is_auto_language(params.language)) {
-        language = params.language;
+    if (!t2_is_auto_language(lang)) {
+        language = lang;
         const auto & langs = ctx->model.languages;
         if (std::find(langs.begin(), langs.end(), language) == langs.end()) {
             std::string all;
@@ -134,7 +106,7 @@ static bool build_prompt(t2_context * ctx, const t2_full_params & params, std::v
         }
         lang_tok = "<|" + language + "|>";
     }
-    const char * mode_tok = params.transcript_mode == T2_MODE_CLEAN ? "<|clean|>" : "<|verbatim|>";
+    const char * mode_tok = mode == T2_MODE_CLEAN ? "<|clean|>" : "<|verbatim|>";
     const std::string toks[] = { "<|startofcontext|>", "<|startoftranscript|>", "<|pnc|>", mode_tok, lang_tok };
     prompt.clear();
     prompt.push_back(vocab.decoder_start_id);
@@ -160,8 +132,8 @@ static void reset_results(t2_context * ctx) {
 
 // Greedy decoding of `n_seq` sequences (decoder slots 0 .. n_seq-1) in lockstep. Every sequence
 // starts with the same prompt and stops at <|endoftext|> or when it reaches max_length tokens.
-static int greedy_decode(t2_context * ctx, const std::vector<int32_t> & prompt, int max_length, int n_seq,
-                         const std::vector<bool> & skip, std::vector<std::vector<int32_t>> & generated) {
+int t2_greedy_decode(t2_context * ctx, const std::vector<int32_t> & prompt, int max_length, int n_seq,
+                     const std::vector<bool> & skip, std::vector<std::vector<int32_t>> & generated) {
     auto & rt    = ctx->rt;
     auto & model = ctx->model;
     const int n_vocab = model.hp.n_vocab;
@@ -479,7 +451,7 @@ static int run(t2_context * ctx, const t2_full_params & params, const float * sa
 
     std::vector<int32_t> prompt;
     std::string          language;
-    if (!build_prompt(ctx, params, prompt, language)) {
+    if (!t2_build_prompt(ctx, params.language, params.transcript_mode, prompt, language)) {
         return -2;
     }
     const int max_length = std::min(params.max_length > 0 ? params.max_length : hp.max_length, ctx->rt.n_text_ctx);
@@ -565,7 +537,7 @@ static int run(t2_context * ctx, const t2_full_params & params, const float * sa
             }
             const int rc = n_beams > 1
                 ? beam_decode(ctx, prompt, max_length, n_group, n_beams, params.length_penalty, skip, tokens)
-                : greedy_decode(ctx, prompt, max_length, n_group, skip, tokens);
+                : t2_greedy_decode(ctx, prompt, max_length, n_group, skip, tokens);
             if (rc != 0) {
                 return -4;
             }

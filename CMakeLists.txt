@@ -14,6 +14,7 @@ option(BUILD_SHARED_LIBS "build shared libraries" OFF)
 option(T2_BUILD_TOOLS "transcribe2: build the command line tools" ON)
 option(T2_BUILD_TESTS "transcribe2: build the tests"              ON)
 option(T2_ALL_WARNINGS "transcribe2: enable compiler warnings"    ON)
+option(T2_MINIAUDIO    "transcribe2: microphone capture in transcribe2-stream (miniaudio)" ON)
 
 # ---------------------------------------------------------------------------
 # ggml (git submodule). Backends are chosen with the usual GGML_* options,
@@ -40,6 +41,8 @@ add_library(transcribe2
     src/t2-tokenizer.cpp
     src/t2-align.cpp
     src/t2-unicode.cpp
+    src/t2-stream.cpp
+    src/t2-vad.cpp
     third_party/utf8proc/utf8proc.c
 )
 set_source_files_properties(third_party/utf8proc/utf8proc.c PROPERTIES COMPILE_DEFINITIONS UTF8PROC_STATIC)
@@ -58,7 +61,7 @@ endif()
 if (T2_ALL_WARNINGS AND NOT MSVC)
     set_source_files_properties(
         src/transcribe2.cpp src/t2-common.cpp src/t2-audio.cpp src/t2-mel.cpp src/t2-model.cpp
-        src/t2-tokenizer.cpp src/t2-align.cpp src/t2-unicode.cpp
+        src/t2-tokenizer.cpp src/t2-align.cpp src/t2-unicode.cpp src/t2-stream.cpp src/t2-vad.cpp
         PROPERTIES COMPILE_OPTIONS "-Wall;-Wextra;-Wno-unused-parameter")
 endif()
 

@@ -359,6 +359,15 @@ std::string t2_vocab::piece_to_string(const std::string & piece) const {
     return decode_pieces({ piece });
 }
 
+std::string t2_vocab::pieces_to_string(const std::vector<std::string> & pieces) const {
+    return decode_pieces(pieces);
+}
+
+bool t2_vocab::is_byte_piece(const std::string & piece) {
+    uint8_t b;
+    return parse_byte_token(piece, b);
+}
+
 std::string t2_vocab::normalize_main(const std::string & text) const {
     std::string s = charsmap.normalize(text);
     if (!s.empty()) {

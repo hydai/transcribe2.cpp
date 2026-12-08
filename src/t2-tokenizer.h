@@ -61,6 +61,8 @@ struct t2_vocab {
     std::string decode(const std::vector<int32_t> & ids, bool skip_special = true) const;
     // convert_tokens_to_string([piece]) (no outer strip)
     std::string piece_to_string(const std::string & piece) const;
+    std::string pieces_to_string(const std::vector<std::string> & pieces) const;
+    static bool is_byte_piece(const std::string & piece);
 
     // main tokenizer: normalize + BPE ("tokenize")
     std::vector<int32_t> tokenize(const std::string & text) const;
