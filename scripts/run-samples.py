@@ -81,6 +81,8 @@ def main():
     ap.add_argument("--tol", type=float, default=0.02, help="word time tolerance in seconds")
     ap.add_argument("--languages", default=None, help="subset of languages")
     ap.add_argument("--auto", action="store_true", help="let the model detect the language")
+    ap.add_argument("--min-match", type=float, default=1.0,
+                    help="fraction of transcripts that must match exactly for exit code 0")
     ap.add_argument("-v", "--verbose", action="store_true")
     ap.add_argument("extra", nargs="*", help="extra CLI arguments (after --)")
     args = ap.parse_args()
@@ -153,7 +155,8 @@ def main():
         er, nr = wer_ref[mode]
         print(f"WER/CER [{mode}] vs FLEURS references: {100.0 * e / max(n, 1):.2f}%  "
               f"(transformers: {100.0 * er / max(nr, 1):.2f}%)")
-    return 0 if totals["transcript"][0] == totals["transcript"][1] else 1
+    good, n = totals["transcript"]
+    return 0 if n > 0 and good >= args.min_match * n else 1
 
 
 if __name__ == "__main__":
