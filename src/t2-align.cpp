@@ -255,7 +255,7 @@ bool t2_place_word_boundaries(const std::vector<double> & start_scores, const st
 }
 
 // ===========================================================================
-// one chunk
+// timing helpers
 // ===========================================================================
 
 static void log_softmax_rows(const float * x, int T, int C, std::vector<float> & out) {
@@ -278,26 +278,99 @@ static void log_softmax_rows(const float * x, int T, int C, std::vector<float> &
     }
 }
 
-void t2_align_chunk(const t2_align_params & p, const std::vector<t2_align_word> & words, const float * ctc_logits,
-                    int n_enc, int n_ctc, int32_t blank, const float * bnd_logits, int n_mel,
-                    std::vector<t2_timed_word> & timed, std::vector<std::string> & unaligned, std::string & error) {
-    timed.clear();
-    unaligned.clear();
-    error.clear();
+struct word_span {
+    std::string text;
+    int         start; // spectrogram frames
+    int         end;
+};
 
+static int count_repeats(const std::vector<int32_t> & labels) {
+    int r = 0;
+    for (size_t i = 1; i < labels.size(); ++i) {
+        r += labels[i] == labels[i - 1] ? 1 : 0;
+    }
+    return r;
+}
+
+static std::vector<int32_t> all_labels(const std::vector<t2_align_word> & words) {
     std::vector<int32_t> labels;
     for (const auto & w : words) {
         labels.insert(labels.end(), w.labels.begin(), w.labels.end());
     }
-    if (labels.empty()) {
+    return labels;
+}
+
+static void unaligned_from(const std::vector<t2_align_word> & words, size_t first_word, std::vector<std::string> & out) {
+    for (size_t i = first_word; i < words.size(); ++i) {
+        if (!words[i].labels.empty()) {
+            out.push_back(words[i].text);
+        }
+    }
+}
+
+// transformers' _time_words: word spans from label spans (spectrogram frames over `n_mel` frames), then the
+// word boundary head's refinement when `bnd` ([n_mel][2]) is given
+static void time_words(const t2_align_params & p, const std::vector<t2_align_word> & words,
+                       const std::vector<std::pair<int, int>> & label_spans, const float * bnd, int n_mel,
+                       std::vector<t2_timed_word> & timed, std::string & error) {
+    std::vector<word_span> spans;
+    size_t li = 0;
+    for (const auto & w : words) {
+        if (w.labels.empty()) {
+            continue;
+        }
+        if (li + w.labels.size() > label_spans.size()) {
+            break;
+        }
+        spans.push_back({ w.text, label_spans[li].first, label_spans[li + w.labels.size() - 1].second });
+        li += w.labels.size();
+    }
+    const double hop = p.hop_s;
+    auto ctc_times = [&]() {
+        for (const auto & w : spans) {
+            timed.push_back({ w.text, w.start * hop, std::min(w.end, n_mel) * hop });
+        }
+    };
+    if (!bnd || n_mel <= 0) {
+        ctc_times();
         return;
     }
-    int repeats = 0;
-    for (size_t i = 1; i < labels.size(); ++i) {
-        repeats += labels[i] == labels[i - 1] ? 1 : 0;
+    // log-sigmoid scores of a word starting / ending at each frame, plus a repeated last position
+    std::vector<double> s_start(n_mel + 1), s_end(n_mel + 1);
+    for (int t = 0; t < n_mel; ++t) {
+        for (int k = 0; k < 2; ++k) {
+            const float x  = bnd[(size_t) t * 2 + k];
+            const float ls = std::min(0.0f, x) - std::log1p(std::exp(-std::fabs(x)));
+            (k == 0 ? s_start : s_end)[t] = ls;
+        }
     }
-    // frames of the head on this chunk's valid spectrogram frames
-    const int num_frames = std::min(n_enc, (n_mel + p.subsampling_factor - 1) / p.subsampling_factor);
+    s_start[n_mel] = s_start[n_mel - 1];
+    s_end[n_mel]   = s_end[n_mel - 1];
+
+    std::vector<std::pair<double, double>> anchors;
+    for (const auto & w : spans) {
+        anchors.push_back({ (double) w.start, (double) w.end });
+    }
+    std::vector<std::pair<int, int>> bounds;
+    if (!t2_place_word_boundaries(s_start, s_end, anchors, p.window_frames, p.penalty, p.min_duration, bounds)) {
+        ctc_times();
+        error = t2_format("Infeasible word boundary placement: %zu words in %d spectrogram frames with "
+                          "`word_boundary_min_duration_frames=%d` and `word_boundary_window_frames=%d`; the words "
+                          "keep the word timestamp head's times.",
+                          spans.size(), n_mel, p.min_duration, p.window_frames);
+        return;
+    }
+    for (size_t i = 0; i < spans.size(); ++i) {
+        timed.push_back({ spans[i].text, bounds[i].first * hop, bounds[i].second * hop });
+    }
+}
+
+// transformers' _align_row on log-probabilities [num_frames][C] (labels / blank in that class space);
+// returns the label spans on the spectrogram frames, or false with `error` set
+static bool align_row(const t2_align_params & p, const float * lp_in, int num_frames, int C,
+                      const std::vector<int32_t> & labels, int32_t blank, std::vector<std::pair<int, int>> & label_spans,
+                      std::string & error) {
+    const int repeats = count_repeats(labels);
     int split = 0;
     for (int parts : { 1, 2 }) {
         if (num_frames * parts >= (int) labels.size() + repeats) {
@@ -308,96 +381,244 @@ void t2_align_chunk(const t2_align_params & p, const std::vector<t2_align_word> 
     if (split == 0) {
         error = t2_format("%d frames are too few for %zu CTC labels with %d adjacent repeats, even with each frame "
                           "split in two.", num_frames, labels.size(), repeats);
-        for (const auto & w : words) {
-            if (!w.labels.empty()) {
-                unaligned.push_back(w.text);
-            }
-        }
-        return;
+        return false;
     }
-
-    std::vector<float> lp;
-    log_softmax_rows(ctc_logits, num_frames, n_ctc, lp);
+    std::vector<float> rep;
+    const float * lp = lp_in;
     if (split > 1) {
-        std::vector<float> rep((size_t) num_frames * split * n_ctc);
+        rep.resize((size_t) num_frames * split * C);
         for (int t = 0; t < num_frames; ++t) {
             for (int s = 0; s < split; ++s) {
-                std::copy(lp.begin() + (size_t) t * n_ctc, lp.begin() + (size_t) (t + 1) * n_ctc,
-                          rep.begin() + ((size_t) t * split + s) * n_ctc);
+                std::copy(lp_in + (size_t) t * C, lp_in + (size_t) (t + 1) * C, rep.begin() + ((size_t) t * split + s) * C);
             }
         }
-        lp.swap(rep);
+        lp = rep.data();
     }
     std::vector<int32_t> frame_labels;
-    if (!t2_ctc_forced_align(lp.data(), num_frames * split, n_ctc, labels, blank, frame_labels)) {
+    if (!t2_ctc_forced_align(lp, num_frames * split, C, labels, blank, frame_labels)) {
         error = "forced alignment failed";
-        for (const auto & w : words) {
-            if (!w.labels.empty()) {
-                unaligned.push_back(w.text);
-            }
-        }
-        return;
+        return false;
     }
     const int step = p.subsampling_factor / split;
-    std::vector<std::pair<int, int>> label_spans;
+    label_spans.clear();
     for (const auto & s : t2_merge_tokens(frame_labels, blank)) {
         label_spans.push_back({ s.start * step, s.end * step });
     }
+    return true;
+}
 
-    // each word: its first label's start, its last label's end (spectrogram frames)
-    struct wspan {
-        std::string text;
-        int         start, end;
-    };
-    std::vector<wspan> word_spans;
-    size_t li = 0;
-    for (const auto & w : words) {
-        if (w.labels.empty()) {
-            continue;
-        }
-        if (li + w.labels.size() > label_spans.size()) {
-            break; // cannot happen with a valid alignment
-        }
-        word_spans.push_back({ w.text, label_spans[li].first, label_spans[li + w.labels.size() - 1].second });
-        li += w.labels.size();
+// ===========================================================================
+// one chunk (transcription)
+// ===========================================================================
+
+void t2_align_chunk(const t2_align_params & p, const std::vector<t2_align_word> & words, const float * ctc_logits,
+                    int n_enc, int n_ctc, int32_t blank, const float * bnd_logits, int n_mel,
+                    std::vector<t2_timed_word> & timed, std::vector<std::string> & unaligned, std::string & error) {
+    timed.clear();
+    unaligned.clear();
+    error.clear();
+    const std::vector<int32_t> labels = all_labels(words);
+    if (labels.empty()) {
+        return;
     }
+    // frames of the head on this chunk's valid spectrogram frames
+    const int num_frames = std::min(n_enc, (n_mel + p.subsampling_factor - 1) / p.subsampling_factor);
+    std::vector<float> lp;
+    log_softmax_rows(ctc_logits, num_frames, n_ctc, lp);
+    std::vector<std::pair<int, int>> label_spans;
+    if (!align_row(p, lp.data(), num_frames, n_ctc, labels, blank, label_spans, error)) {
+        unaligned_from(words, 0, unaligned);
+        return;
+    }
+    time_words(p, words, label_spans, bnd_logits, n_mel, timed, error);
+}
 
-    const double hop = p.hop_s;
-    if (!bnd_logits) {
-        for (const auto & w : word_spans) {
-            timed.push_back({ w.text, w.start * hop, std::min(w.end, n_mel) * hop });
+// ===========================================================================
+// one text over many chunks (forced alignment)
+// ===========================================================================
+
+void t2_align_classes::init(const std::vector<t2_align_word> & words, int32_t blank) {
+    ids = all_labels(words);
+    ids.push_back(blank);
+    std::sort(ids.begin(), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    blank_index = index(blank);
+}
+
+int32_t t2_align_classes::index(int32_t id) const {
+    auto it = std::lower_bound(ids.begin(), ids.end(), id);
+    return (it != ids.end() && *it == id) ? (int32_t) (it - ids.begin()) : -1;
+}
+
+void t2_align_collect(const t2_align_classes & classes, const float * ctc_logits, int n_enc, int n_ctc, int n_mel,
+                      int subsampling_factor, const float * bnd_logits, t2_align_chunk_data & out) {
+    const int T = std::min(n_enc, (n_mel + subsampling_factor - 1) / subsampling_factor);
+    const int C = (int) classes.ids.size();
+    out.n_frames = T;
+    out.n_mel    = n_mel;
+    out.log_probs.resize((size_t) T * C);
+    std::vector<float> row;
+    for (int t = 0; t < T; ++t) {
+        log_softmax_rows(ctc_logits + (size_t) t * n_ctc, 1, n_ctc, row);
+        for (int c = 0; c < C; ++c) {
+            out.log_probs[(size_t) t * C + c] = row[classes.ids[c]];
         }
+    }
+    out.bnd_logits.clear();
+    if (bnd_logits) {
+        out.bnd_logits.assign(bnd_logits, bnd_logits + (size_t) n_mel * 2);
+    }
+}
+
+void t2_align_text(const t2_align_params & p, const std::vector<t2_align_word> & words, const t2_align_classes & classes,
+                   const std::vector<t2_align_chunk_data> & chunks, std::vector<t2_timed_word> & timed,
+                   std::vector<std::string> & unaligned, std::string & error) {
+    timed.clear();
+    unaligned.clear();
+    error.clear();
+    if (chunks.empty()) {
+        return;
+    }
+    const int C = (int) classes.ids.size();
+    std::vector<int32_t> labels;
+    for (int32_t id : all_labels(words)) {
+        labels.push_back(classes.index(id));
+    }
+    const int32_t blank = classes.blank_index;
+    const bool    bnd   = !chunks[0].bnd_logits.empty();
+
+    if (chunks.size() == 1) {
+        if (labels.empty()) {
+            return;
+        }
+        const auto & ch = chunks[0];
+        std::vector<std::pair<int, int>> label_spans;
+        if (!align_row(p, ch.log_probs.data(), ch.n_frames, C, labels, blank, label_spans, error)) {
+            unaligned_from(words, 0, unaligned);
+            return;
+        }
+        time_words(p, words, label_spans, bnd ? ch.bnd_logits.data() : nullptr, ch.n_mel, timed, error);
         return;
     }
 
-    // log-sigmoid scores of a word starting / ending at each frame, plus a repeated last position
-    std::vector<double> s_start(n_mel + 1), s_end(n_mel + 1);
-    for (int t = 0; t < n_mel; ++t) {
-        for (int k = 0; k < 2; ++k) {
-            const float x  = bnd_logits[(size_t) t * 2 + k];
-            const float ls = std::min(0.0f, x) - std::log1p(std::exp(-std::fabs(x)));
-            (k == 0 ? s_start : s_end)[t] = ls;
+    // _align_labels_across_chunks: frames of the head of all chunks taken as one sequence
+    const int n_chunks = (int) chunks.size();
+    std::vector<std::pair<int, int>> spans; // head frames over all chunks
+    int first_chunk = 0;
+    size_t first_label = 0;
+    for (int cut = 1; cut <= n_chunks; ++cut) {
+        if (first_label == labels.size()) {
+            break;
         }
-    }
-    s_start[n_mel] = s_start[n_mel - 1];
-    s_end[n_mel]   = s_end[n_mel - 1];
+        const int  last_chunk  = std::min(cut + 2, n_chunks); // exclusive
+        const bool reaches_end = last_chunk == n_chunks;
+        size_t end_label = labels.size();
+        if (!reaches_end) {
+            size_t frames = 0;
+            for (int c = first_chunk; c < last_chunk; ++c) {
+                frames += chunks[c].n_frames;
+            }
+            end_label = std::min(labels.size(), first_label + frames);
+        }
+        std::vector<int32_t> piece(labels.begin() + first_label, labels.begin() + end_label);
+        const int piece_repeats = count_repeats(piece);
+        // the classes of this piece and the blank (sorted, the blank is the largest id)
+        std::vector<int32_t> sub = piece;
+        sub.push_back(blank);
+        std::sort(sub.begin(), sub.end());
+        sub.erase(std::unique(sub.begin(), sub.end()), sub.end());
+        const int Cs = (int) sub.size();
+        std::vector<int32_t> targets(piece.size());
+        for (size_t i = 0; i < piece.size(); ++i) {
+            targets[i] = (int32_t) (std::lower_bound(sub.begin(), sub.end(), piece[i]) - sub.begin());
+        }
+        const int32_t sub_blank = (int32_t) (std::lower_bound(sub.begin(), sub.end(), blank) - sub.begin());
 
-    std::vector<std::pair<double, double>> anchors;
-    for (const auto & w : word_spans) {
-        anchors.push_back({ (double) w.start, (double) w.end });
-    }
-    std::vector<std::pair<int, int>> bounds;
-    if (!t2_place_word_boundaries(s_start, s_end, anchors, p.window_frames, p.penalty, p.min_duration, bounds)) {
-        for (const auto & w : word_spans) {
-            timed.push_back({ w.text, w.start * hop, std::min(w.end, n_mel) * hop });
+        std::vector<float> lp;
+        int T = 0;
+        for (int c = first_chunk; c < last_chunk; ++c) {
+            T += chunks[c].n_frames;
         }
-        error = t2_format("Infeasible word boundary placement: %zu words in %d spectrogram frames with "
-                          "`word_boundary_min_duration_frames=%d` and `word_boundary_window_frames=%d`; the words "
-                          "keep the word timestamp head's times.",
-                          word_spans.size(), n_mel, p.min_duration, p.window_frames);
-        return;
+        const int need = (int) piece.size() + piece_repeats;
+        const int n_free = (!reaches_end || T < need) ? need : 0; // free frames let the text end anywhere
+        lp.assign((size_t) (T + n_free) * Cs, 0.0f);
+        int row = 0;
+        for (int c = first_chunk; c < last_chunk; ++c) {
+            for (int t = 0; t < chunks[c].n_frames; ++t, ++row) {
+                for (int k = 0; k < Cs; ++k) {
+                    lp[(size_t) row * Cs + k] = chunks[c].log_probs[(size_t) t * C + sub[k]];
+                }
+            }
+        }
+        std::vector<int32_t> frame_labels;
+        if (!t2_ctc_forced_align(lp.data(), T + n_free, Cs, targets, sub_blank, frame_labels)) {
+            error = "forced alignment failed";
+            break;
+        }
+        for (auto & l : frame_labels) {
+            l = sub[l]; // back to the classes of the text
+        }
+        int end = 0;
+        for (int c = first_chunk; c < cut; ++c) {
+            end += chunks[c].n_frames;
+        }
+        if (cut < n_chunks && !(frame_labels[end - 1] == blank && frame_labels[end] == blank)) {
+            continue; // no clean cut on a blank: align from the same chunk with one more chunk
+        }
+        int offset = 0;
+        for (int c = 0; c < first_chunk; ++c) {
+            offset += chunks[c].n_frames;
+        }
+        const auto kept = t2_merge_tokens(std::vector<int32_t>(frame_labels.begin(), frame_labels.begin() + end), blank);
+        for (const auto & s : kept) {
+            spans.push_back({ s.start + offset, s.end + offset });
+        }
+        first_chunk = cut;
+        first_label += kept.size();
     }
-    for (size_t i = 0; i < word_spans.size(); ++i) {
-        timed.push_back({ word_spans[i].text, bounds[i].first * hop, bounds[i].second * hop });
+
+    // words with all their labels kept are timed; the rest run past the audio
+    std::vector<t2_align_word> kept_words;
+    size_t kept_labels = 0;
+    size_t i_word = 0;
+    for (; i_word < words.size(); ++i_word) {
+        if (kept_labels + words[i_word].labels.size() > spans.size()) {
+            break;
+        }
+        kept_words.push_back(words[i_word]);
+        kept_labels += words[i_word].labels.size();
+    }
+    unaligned_from(words, i_word, unaligned);
+
+    // head frames -> spectrogram frames of the whole audio, each frame from its own chunk's start
+    std::vector<int> frame_starts, chunk_ends;
+    int chunk_start = 0, n_mel_total = 0;
+    for (const auto & ch : chunks) {
+        for (int t = 0; t < ch.n_frames; ++t) {
+            frame_starts.push_back(chunk_start + p.subsampling_factor * t);
+            chunk_ends.push_back(chunk_start + ch.n_mel);
+        }
+        chunk_start += ch.n_mel;
+        n_mel_total += ch.n_mel;
+    }
+    std::vector<std::pair<int, int>> label_spans;
+    for (size_t k = 0; k < kept_labels; ++k) {
+        const int s = spans[k].first, e = spans[k].second;
+        label_spans.push_back({ frame_starts[s], std::min(frame_starts[e - 1] + p.subsampling_factor, chunk_ends[e - 1]) });
+    }
+    std::vector<float> bnd_all;
+    if (bnd) {
+        for (const auto & ch : chunks) {
+            bnd_all.insert(bnd_all.end(), ch.bnd_logits.begin(), ch.bnd_logits.end());
+        }
+    }
+    std::string err2;
+    time_words(p, kept_words, label_spans, bnd ? bnd_all.data() : nullptr, n_mel_total, timed, err2);
+    if (!unaligned.empty()) {
+        error = t2_format("The last %zu words of the text could not be aligned; it may not match the audio.",
+                          unaligned.size());
+    }
+    if (!err2.empty()) {
+        error += (error.empty() ? "" : " ") + err2;
     }
 }

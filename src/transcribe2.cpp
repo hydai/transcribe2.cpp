@@ -244,9 +244,14 @@ static int run(t2_context * ctx, const t2_full_params & params, const float * sa
     bool chunked = false;
     const auto chunks = t2_split_audio(samples, n_samples, hp.mel.sample_rate, hp.max_clip_s, hp.overlap_s,
                                        hp.min_energy_window, chunked);
-    if (forced && chunks.size() > 1) {
-        T2_LOG_WARN("%s: forced alignment of audio longer than one chunk aligns the text on each chunk's share is "
-                    "not supported yet; aligning on the first %.1f s\n", __func__, hp.max_clip_s);
+
+    // forced alignment: the text is aligned over all the chunks at the end
+    std::vector<t2_align_word>       fa_words;
+    t2_align_classes                 fa_classes;
+    std::vector<t2_align_chunk_data> fa_chunks;
+    if (forced) {
+        fa_words = t2_alignment_targets(vocab, align_text, language);
+        fa_classes.init(fa_words, vocab.blank_id);
     }
 
     t2_align_params ap;
@@ -279,7 +284,11 @@ static int run(t2_context * ctx, const t2_full_params & params, const float * sa
             }
             std::string chunk_text;
             if (forced) {
-                chunk_text = ic == 0 ? std::string(align_text) : std::string();
+                fa_chunks.emplace_back();
+                t2_align_collect(fa_classes, enc.ctc_logits.data(), enc.n_enc, hp.n_ctc_vocab, enc.n_mel,
+                                 hp.sub_factor,
+                                 align_out == T2_ALIGN_OUT_BOUNDARY ? enc.bnd_logits.data() : nullptr,
+                                 fa_chunks.back());
             } else {
                 if (greedy_decode(ctx, prompt, max_length, seg.tokens) != 0) {
                     return -4;
@@ -290,7 +299,7 @@ static int run(t2_context * ctx, const t2_full_params & params, const float * sa
                 seg.text   = chunk_text;
             }
 
-            if (align_out != T2_ALIGN_OUT_NONE && !chunk_text.empty()) {
+            if (!forced && align_out != T2_ALIGN_OUT_NONE && !chunk_text.empty()) {
                 const int64_t t_al = t2_time_us();
                 const auto targets = t2_alignment_targets(vocab, chunk_text, language);
                 std::vector<t2_timed_word> timed;
@@ -328,6 +337,18 @@ static int run(t2_context * ctx, const t2_full_params & params, const float * sa
     }
 
     if (forced) {
+        const int64_t t_al = t2_time_us();
+        std::string err;
+        t2_align_text(ap, fa_words, fa_classes, fa_chunks, ctx->words, ctx->unaligned, err);
+        for (auto & w : ctx->words) {
+            w.t0 = std::round(w.t0 * 100.0) / 100.0;
+            w.t1 = std::round(w.t1 * 100.0) / 100.0;
+        }
+        if (!err.empty()) {
+            errors.push_back(err);
+        }
+        ctx->rt.t_align_us += t2_time_us() - t_al;
+        ctx->rt.n_align++;
         ctx->text = t2_strip(align_text);
     } else {
         std::vector<std::string> texts;

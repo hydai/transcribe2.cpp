@@ -61,3 +61,29 @@ struct t2_align_params {
 void t2_align_chunk(const t2_align_params & p, const std::vector<t2_align_word> & words, const float * ctc_logits,
                     int n_enc, int n_ctc, int32_t blank, const float * bnd_logits, int n_mel,
                     std::vector<t2_timed_word> & timed, std::vector<std::string> & unaligned, std::string & error);
+
+// Alignment of one text over the chunks of long audio (forced alignment). The log-probabilities of
+// the CTC head are kept only for the classes of the text and the blank.
+struct t2_align_classes {
+    std::vector<int32_t> ids; // sorted class ids (the labels of the text and the blank)
+    int32_t              blank_index = -1;
+
+    void    init(const std::vector<t2_align_word> & words, int32_t blank);
+    int32_t index(int32_t id) const; // position of `id` in `ids`
+};
+
+struct t2_align_chunk_data {
+    int                n_frames = 0; // frames of the CTC head on this chunk
+    int                n_mel    = 0; // valid spectrogram frames
+    std::vector<float> log_probs;    // [n_frames][classes] log-softmax over all CTC classes, columns subset
+    std::vector<float> bnd_logits;   // [n_mel][2] (empty: CTC times only)
+};
+
+// select the class columns of one chunk's CTC logits ([n_enc][n_ctc]) after the log-softmax
+void t2_align_collect(const t2_align_classes & classes, const float * ctc_logits, int n_enc, int n_ctc, int n_mel,
+                      int subsampling_factor, const float * bnd_logits, t2_align_chunk_data & out);
+
+// transformers' _align_text_across_chunks (one chunk: _align_row)
+void t2_align_text(const t2_align_params & p, const std::vector<t2_align_word> & words, const t2_align_classes & classes,
+                   const std::vector<t2_align_chunk_data> & chunks, std::vector<t2_timed_word> & timed,
+                   std::vector<std::string> & unaligned, std::string & error);
