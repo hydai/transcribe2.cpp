@@ -1,0 +1,11 @@
+# Python tooling for transcribe2.cpp (conversion + reference/validation only;
+# the C++ runtime has no Python dependency).
+#   uv venv --python=3.12 .venv && source .venv/bin/activate
+#   uv pip install -r scripts/requirements.txt
+numpy
+safetensors
+gguf
+# reference implementation (cohere_asr_v2 lives on transformers main)
+transformers[torch,audio] @ git+https://github.com/huggingface/transformers
+torchaudio
+soundfile
