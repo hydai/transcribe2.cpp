@@ -63,7 +63,7 @@ static void to_f32(const ggml_tensor * t, const uint8_t * src, std::vector<float
 
 int main(int argc, char ** argv) {
     if (argc < 4) {
-        fprintf(stderr, "usage: %s IN.gguf OUT.gguf TYPE [--keep-embd] [-t THREADS]\n  TYPE:", argv[0]);
+        fprintf(stderr, "usage: %s IN.gguf OUT.gguf TYPE [--keep-embd] [-t THREADS] [-v]\n  TYPE:", argv[0]);
         for (const auto & t : k_types) {
             fprintf(stderr, " %s", t.name);
         }
@@ -72,10 +72,13 @@ int main(int argc, char ** argv) {
     }
     const std::string fin = argv[1], fout = argv[2], tname = argv[3];
     bool keep_embd = false;
+    bool verbose   = false;
     int  n_threads = (int) std::max(1u, std::thread::hardware_concurrency() / 2);
     for (int i = 4; i < argc; ++i) {
         if (!strcmp(argv[i], "--keep-embd")) {
             keep_embd = true;
+        } else if (!strcmp(argv[i], "-v")) {
+            verbose = true;
         } else if (!strcmp(argv[i], "-t") && i + 1 < argc) {
             n_threads = atoi(argv[++i]);
         }
@@ -179,7 +182,7 @@ int main(int argc, char ** argv) {
                 out = dst.data();
                 out_size = dst.size();
             }
-            printf("%-36s %-14s %6s -> %-6s %8.2f MB -> %8.2f MB\n", name,
+            if (verbose) printf("%-36s %-14s %6s -> %-6s %8.2f MB -> %8.2f MB\n", name,
                    (std::to_string(t->ne[0]) + "x" + std::to_string(t->ne[1])).c_str(), ggml_type_name(t->type),
                    ggml_type_name(nt), nb / 1e6, out_size / 1e6);
         }

@@ -17,6 +17,24 @@
 
 可行性分析與設計說明見 [docs/feasibility-and-design.md](docs/feasibility-and-design.md)。
 
+## 快速開始（Makefile）
+
+不想自己下指令的話，`make` 會處理建置、下載模型（curl，不需要 Python）、轉檔、量化與執行：
+
+```bash
+git clone --recursive <this repo> transcribe2.cpp && cd transcribe2.cpp
+make                                            # 建置（macOS 預設 Metal）
+make models                                     # 下載 + 轉檔 + 量化 Nano（q8_0）
+make run FILE=audio.mp3                         # 轉錄（自動偵測語言）
+make run FILE=talk.wav L=en ARGS="-wt -osrt"    # 指定語言、10 ms 字詞時間戳、輸出 .srt
+make test                                       # 單元測試 + 官方參考樣本比對
+make help                                       # 全部目標與變數
+```
+
+常用變數：`MODEL=nano|2b`、`QUANT=f16|q8_0|q5_k|q4_k|…`、`GPU=auto|metal|cuda|vulkan|cpu`、
+`L=auto|en|zh|…`、`FILE=…`、`ARGS=…`。例如 `make run MODEL=2b QUANT=q4_k FILE=meeting.mp3`
+會自動下載並準備 2B 的 q4_k 模型再轉錄。
+
 ## 建置
 
 ```bash
