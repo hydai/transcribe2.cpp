@@ -69,6 +69,7 @@ struct t2_context_params {
     int  gpu_device; // index among the GPU devices
     int  n_threads;  // CPU threads (<= 0: number of performance cores)
     bool flash_attn; // use flash attention where the backend supports it
+    int  n_batch;    // audio chunks decoded in parallel (<= 0: 8)
 };
 
 typedef void (*t2_progress_callback)(struct t2_context * ctx, int progress /* 0-100 */, void * user_data);

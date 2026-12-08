@@ -63,17 +63,16 @@ struct t2_hparams {
 };
 
 struct t2_enc_ffn {
-    ggml_tensor * norm   = nullptr;
-    ggml_tensor * gate_w = nullptr, * gate_b = nullptr;
-    ggml_tensor * up_w   = nullptr, * up_b   = nullptr;
-    ggml_tensor * down_w = nullptr, * down_b = nullptr;
+    ggml_tensor * norm      = nullptr;
+    ggml_tensor * gate_up_w = nullptr, * gate_up_b = nullptr; // [D, 2F]: gate rows then up rows
+    ggml_tensor * down_w    = nullptr, * down_b    = nullptr;
 };
 
 struct t2_enc_layer {
     t2_enc_ffn ffn1, ffn2;
 
     ggml_tensor * attn_norm = nullptr;
-    ggml_tensor * q_w = nullptr, * k_w = nullptr, * v_w = nullptr;
+    ggml_tensor * qkv_w = nullptr;                    // [D, 3D]
     ggml_tensor * o_w = nullptr, * o_b = nullptr;
     ggml_tensor * q_norm = nullptr, * k_norm = nullptr;
 
@@ -83,18 +82,20 @@ struct t2_enc_layer {
     ggml_tensor * pw2_w = nullptr, * pw2_b = nullptr;
 };
 
-struct t2_attn {
-    ggml_tensor * q_w = nullptr, * k_w = nullptr, * v_w = nullptr, * o_w = nullptr;
-    ggml_tensor * q_norm = nullptr, * k_norm = nullptr;
-};
-
 struct t2_dec_layer {
     ggml_tensor * attn_norm  = nullptr;
-    t2_attn       self_attn;
+    ggml_tensor * qkv_w      = nullptr; // [D, hd*(H + 2*Hkv)]
+    ggml_tensor * o_w        = nullptr;
+    ggml_tensor * q_norm     = nullptr, * k_norm = nullptr;
+
     ggml_tensor * cross_norm = nullptr;
-    t2_attn       cross_attn;
+    ggml_tensor * cq_w       = nullptr;
+    ggml_tensor * ckv_w      = nullptr; // [D, 2*hd*H]: K rows then V rows
+    ggml_tensor * co_w       = nullptr;
+    ggml_tensor * cq_norm    = nullptr, * ck_norm = nullptr;
+
     ggml_tensor * ffn_norm   = nullptr;
-    ggml_tensor * gate_w = nullptr, * up_w = nullptr, * down_w = nullptr;
+    ggml_tensor * gate_up_w  = nullptr, * down_w = nullptr;
 };
 
 struct t2_align_block {
@@ -149,16 +150,24 @@ struct t2_runtime {
     std::vector<ggml_backend_t> backends;
     ggml_backend_sched_t        sched       = nullptr;
     int                         n_threads   = 4;
-    bool                        flash_attn  = false;
+    bool                        flash_attn  = true;  // requested
+    bool                        fa_dec      = false; // flash attention used in the decoder
+    bool                        fa_enc      = false; // ... and in the encoder
 
-    // cross-attention K/V of the current audio chunk, and the self-attention KV cache
+    // cross-attention K/V of the audio chunks being decoded, and the self-attention KV cache, one slot
+    // per sequence of the decoder batch:
+    //   K:              [hd*H, n_ctx, n_seq_max]
+    //   V (fa):         [hd*H, n_ctx, n_seq_max]
+    //   V (no fa):      [n_ctx, hd*H, n_seq_max] (transposed)
+    ggml_type                   kv_type = GGML_TYPE_F16;
     ggml_context *              ctx_kv = nullptr;
     ggml_backend_buffer_t       buf_kv = nullptr;
-    std::vector<ggml_tensor *>  cross_k, cross_v; // [hd*H, n_audio_ctx], [n_audio_ctx, hd*H]
-    std::vector<ggml_tensor *>  self_k, self_v;   // [hd*Hkv, n_text_ctx], [n_text_ctx, hd*Hkv]
+    std::vector<ggml_tensor *>  cross_k, cross_v;
+    std::vector<ggml_tensor *>  self_k, self_v;
     int                         n_audio_ctx = 0;  // capacity in encoder frames
     int                         n_text_ctx  = 0;  // capacity in decoder positions
-    int                         n_enc       = 0;  // encoder frames of the current chunk
+    int                         n_seq_max   = 1;  // decoder batch capacity
+    std::vector<int>            n_enc;            // encoder frames of the chunk in each slot
 
     std::vector<uint8_t> graph_meta;
 
@@ -174,8 +183,8 @@ ggml_backend_buffer_type_t t2_weights_buft(const t2_runtime & rt);
 // 2. read the GGUF file: hyperparameters, vocabularies and weights (into `buft`)
 bool t2_model_load(const std::string & path, t2_model & model, t2_vocab & vocab, ggml_backend_buffer_type_t buft);
 void t2_model_free(t2_model & model);
-// 3. allocate the decoder caches and the scheduler
-bool t2_runtime_alloc(t2_runtime & rt, const t2_model & model);
+// 3. allocate the decoder caches (for `n_seq_max` parallel sequences) and the scheduler
+bool t2_runtime_alloc(t2_runtime & rt, const t2_model & model, int n_seq_max);
 void t2_runtime_free(t2_runtime & rt);
 
 // Outputs of the encoder pass needed by the alignment heads (only filled when requested).
@@ -192,12 +201,13 @@ enum t2_align_outputs {
     T2_ALIGN_OUT_BOUNDARY = 2, // implies CTC
 };
 
-// Run the encoder on [n_frames][n_mels] features: fills the cross-attention K/V of every decoder
-// layer and, optionally, the alignment head logits.
+// Run the encoder on [n_frames][n_mels] features: fills the cross-attention K/V of decoder slot `slot`
+// (unless slot < 0) and, optionally, the alignment head logits.
 bool t2_encode(t2_runtime & rt, const t2_model & model, const float * mel, int n_frames, int align_outputs,
-               t2_encoder_out & out);
+               int slot, t2_encoder_out & out);
 
-// Run the decoder on `n_tokens` tokens at positions [n_past, n_past + n_tokens); returns the
-// logits of the last token.
-bool t2_decode(t2_runtime & rt, const t2_model & model, const int32_t * tokens, int n_tokens, int n_past,
+// Run the decoder on `n_seq` sequences (slots 0 .. n_seq-1) of `n_tokens` tokens each ([n_seq][n_tokens]),
+// at positions [n_past, n_past + n_tokens); returns the logits of the last token of each sequence
+// ([n_seq][n_vocab]).
+bool t2_decode(t2_runtime & rt, const t2_model & model, const int32_t * tokens, int n_tokens, int n_past, int n_seq,
                std::vector<float> & logits);

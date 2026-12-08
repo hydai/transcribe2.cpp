@@ -16,7 +16,8 @@ struct cli_params {
     int                      n_threads  = 0;
     bool                     use_gpu    = true;
     int                      gpu_device = 0;
-    bool                     flash_attn = false;
+    bool                     flash_attn = true;
+    int                      n_batch    = 0;
     bool                     dither     = true;
     int                      max_length = 0;
     std::string              align_text;
@@ -47,7 +48,8 @@ static void usage(const char * argv0) {
             "  -t,  --threads N         CPU threads (default: performance cores)\n"
             "  -ng, --no-gpu            run on the CPU only\n"
             "  -dev, --device N         GPU device index (default: 0)\n"
-            "  -fa, --flash-attn        use flash attention where supported\n"
+            "  -nfa, --no-flash-attn    do not use flash attention\n"
+            "  -b,  --batch N           audio chunks (35 s) decoded in parallel (default: 8)\n"
             "       --no-dither         disable the feature-extractor dither\n"
             "       --max-length N      max decoder length incl. the prompt (default: 512)\n"
             "  -otxt                    write FILE.txt\n"
@@ -115,6 +117,10 @@ static bool parse_args(int argc, char ** argv, cli_params & p) {
             p.gpu_device = atoi(next("--device"));
         } else if (a == "-fa" || a == "--flash-attn") {
             p.flash_attn = true;
+        } else if (a == "-nfa" || a == "--no-flash-attn") {
+            p.flash_attn = false;
+        } else if (a == "-b" || a == "--batch") {
+            p.n_batch = atoi(next("--batch"));
         } else if (a == "--no-dither") {
             p.dither = false;
         } else if (a == "--max-length") {
@@ -260,6 +266,7 @@ int main(int argc, char ** argv) {
     cp.gpu_device = p.gpu_device;
     cp.n_threads  = p.n_threads;
     cp.flash_attn = p.flash_attn;
+    cp.n_batch    = p.n_batch;
     t2_context * ctx = t2_init_from_file(p.model.c_str(), cp);
     if (!ctx) {
         fprintf(stderr, "error: failed to load %s\n", p.model.c_str());

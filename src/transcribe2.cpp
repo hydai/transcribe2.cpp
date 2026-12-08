@@ -57,7 +57,8 @@ struct t2_context_params t2_context_default_params(void) {
     p.use_gpu    = true;
     p.gpu_device = 0;
     p.n_threads  = 0;
-    p.flash_attn = false;
+    p.flash_attn = true;
+    p.n_batch    = 0;
     return p;
 }
 
@@ -86,7 +87,7 @@ struct t2_context * t2_init_from_file(const char * path_model, struct t2_context
     ctx->cparams = params;
     if (!t2_backend_init(ctx->rt, params) ||
         !t2_model_load(path_model, ctx->model, ctx->vocab, t2_weights_buft(ctx->rt)) ||
-        !t2_runtime_alloc(ctx->rt, ctx->model)) {
+        !t2_runtime_alloc(ctx->rt, ctx->model, params.n_batch > 0 ? params.n_batch : 8)) {
         t2_free(ctx);
         return nullptr;
     }
@@ -153,33 +154,57 @@ static void reset_results(t2_context * ctx) {
     ctx->has_align_error = false;
 }
 
-static int greedy_decode(t2_context * ctx, const std::vector<int32_t> & prompt, int max_length,
-                         std::vector<int32_t> & generated) {
+// Greedy decoding of `n_seq` sequences (decoder slots 0 .. n_seq-1) in lockstep. Every sequence
+// starts with the same prompt and stops at <|endoftext|> or when it reaches max_length tokens.
+static int greedy_decode(t2_context * ctx, const std::vector<int32_t> & prompt, int max_length, int n_seq,
+                         const std::vector<bool> & skip, std::vector<std::vector<int32_t>> & generated) {
     auto & rt    = ctx->rt;
     auto & model = ctx->model;
-    generated.clear();
+    const int n_vocab = model.hp.n_vocab;
+    const bool dump   = t2_dump_dir() != nullptr;
+
+    generated.assign(n_seq, {});
+    std::vector<int32_t> input;
+    for (int s = 0; s < n_seq; ++s) {
+        input.insert(input.end(), prompt.begin(), prompt.end());
+    }
     std::vector<float> logits;
-    std::vector<float> all_logits; // debug dump: logits of every generated position
-    const bool dump = t2_dump_dir() != nullptr;
-    if (!t2_decode(rt, model, prompt.data(), (int) prompt.size(), 0, logits)) {
+    std::vector<float> dump_logits; // debug: logits of sequence 0 at every step
+    if (!t2_decode(rt, model, input.data(), (int) prompt.size(), 0, n_seq, logits)) {
         return -1;
     }
+    std::vector<bool> done = skip;
     int n_past = (int) prompt.size();
+    int n_active_seq = n_seq; // sequences in the batch: up to the last unfinished one
     while (true) {
-        if (dump) {
-            all_logits.insert(all_logits.end(), logits.begin(), logits.end());
-            t2_dump("dec_logits_gen", all_logits.data(),
-                    { (int64_t) (all_logits.size() / logits.size()), (int64_t) logits.size() });
+        if (dump && !done[0]) {
+            dump_logits.insert(dump_logits.end(), logits.begin(), logits.begin() + n_vocab);
+            t2_dump("dec_logits_gen", dump_logits.data(), { (int64_t) (dump_logits.size() / n_vocab), n_vocab });
         }
-        const int32_t next = (int32_t) (std::max_element(logits.begin(), logits.end()) - logits.begin());
-        if (next == ctx->vocab.eos_id) {
+        input.assign(n_active_seq, ctx->vocab.eos_id);
+        for (int s = 0; s < n_active_seq; ++s) {
+            if (done[s]) {
+                continue;
+            }
+            const float * l = logits.data() + (size_t) s * n_vocab;
+            const int32_t next = (int32_t) (std::max_element(l, l + n_vocab) - l);
+            if (next == ctx->vocab.eos_id) {
+                done[s] = true;
+                continue;
+            }
+            generated[s].push_back(next);
+            input[s] = next;
+            if (n_past + 1 >= max_length) {
+                done[s] = true; // the sequence (prompt + tokens) reached max_length
+            }
+        }
+        while (n_active_seq > 0 && done[n_active_seq - 1]) {
+            --n_active_seq;
+        }
+        if (n_active_seq == 0) {
             break;
         }
-        generated.push_back(next);
-        if (n_past + 1 >= max_length) {
-            break; // the sequence (prompt + tokens) reached max_length
-        }
-        if (!t2_decode(rt, model, &next, 1, n_past, logits)) {
+        if (!t2_decode(rt, model, input.data(), 1, n_past, n_active_seq, logits)) {
             return -1;
         }
         ++n_past;
@@ -261,78 +286,100 @@ static int run(t2_context * ctx, const t2_full_params & params, const float * sa
     ap.penalty            = hp.penalty;
     ap.min_duration       = hp.min_dur_frames;
 
-    std::vector<float> feats;
-    t2_encoder_out     enc;
-    double             word_offset_s = 0.0; // transformers offsets each chunk by its mel frames * hop
+    std::vector<float>       feats;
+    double                   word_offset_s = 0.0; // transformers offsets each chunk by its mel frames * hop
     std::vector<std::string> errors;
+    const int                n_chunks = (int) chunks.size();
+    const int                n_batch  = forced ? 1 : ctx->rt.n_seq_max;
+    bool                     aborted  = false;
 
-    for (size_t ic = 0; ic < chunks.size(); ++ic) {
-        const auto & ch = chunks[ic];
-        t2_segment seg;
-        seg.t0 = (double) ch.start / hp.mel.sample_rate;
-        seg.t1 = (double) ch.end / hp.mel.sample_rate;
+    for (int g0 = 0; g0 < n_chunks && !aborted; g0 += n_batch) {
+        const int n_group = std::min(n_batch, n_chunks - g0);
+        std::vector<t2_encoder_out> enc(n_group);
+        std::vector<int>            n_frames(n_group, 0);
 
-        const int64_t t_mel = t2_time_us();
-        const int n_frames = t2_compute_features(hp.mel, model.mel_filters.data(), model.window.data(),
-                                                 samples + ch.start, ch.end - ch.start, params.dither, n_threads,
-                                                 feats);
-        ctx->t_mel_us += t2_time_us() - t_mel;
-
-        if (n_frames > 0) {
-            if (!t2_encode(ctx->rt, model, feats.data(), n_frames, align_out, enc)) {
+        // encode every chunk of the group into its decoder slot
+        for (int b = 0; b < n_group; ++b) {
+            const auto & ch = chunks[g0 + b];
+            const int64_t t_mel = t2_time_us();
+            n_frames[b] = t2_compute_features(hp.mel, model.mel_filters.data(), model.window.data(),
+                                              samples + ch.start, ch.end - ch.start, params.dither, n_threads, feats);
+            ctx->t_mel_us += t2_time_us() - t_mel;
+            if (n_frames[b] == 0) {
+                ctx->rt.n_enc[forced ? 0 : b] = 0;
+                continue;
+            }
+            if (!t2_encode(ctx->rt, model, feats.data(), n_frames[b], align_out, forced ? -1 : b, enc[b])) {
                 return -3;
             }
-            std::string chunk_text;
             if (forced) {
                 fa_chunks.emplace_back();
-                t2_align_collect(fa_classes, enc.ctc_logits.data(), enc.n_enc, hp.n_ctc_vocab, enc.n_mel,
-                                 hp.sub_factor,
-                                 align_out == T2_ALIGN_OUT_BOUNDARY ? enc.bnd_logits.data() : nullptr,
+                t2_align_collect(fa_classes, enc[b].ctc_logits.data(), enc[b].n_enc, hp.n_ctc_vocab, enc[b].n_mel,
+                                 hp.sub_factor, align_out == T2_ALIGN_OUT_BOUNDARY ? enc[b].bnd_logits.data() : nullptr,
                                  fa_chunks.back());
-            } else {
-                if (greedy_decode(ctx, prompt, max_length, seg.tokens) != 0) {
-                    return -4;
-                }
+                enc[b].ctc_logits.clear();
+                enc[b].bnd_logits.clear();
+            }
+        }
+
+        // decode the group's chunks together
+        std::vector<std::vector<int32_t>> tokens(n_group);
+        if (!forced) {
+            // chunks without frames (too short) keep their slot but are not decoded
+            std::vector<bool> skip(n_group);
+            for (int b = 0; b < n_group; ++b) {
+                skip[b] = n_frames[b] == 0;
+            }
+            if (greedy_decode(ctx, prompt, max_length, n_group, skip, tokens) != 0) {
+                return -4;
+            }
+        }
+
+        for (int b = 0; b < n_group && !aborted; ++b) {
+            const auto & ch = chunks[g0 + b];
+            t2_segment seg;
+            seg.t0 = (double) ch.start / hp.mel.sample_rate;
+            seg.t1 = (double) ch.end / hp.mel.sample_rate;
+            if (!forced && n_frames[b] > 0) {
+                seg.tokens = tokens[b];
                 std::vector<int32_t> seq = prompt;
                 seq.insert(seq.end(), seg.tokens.begin(), seg.tokens.end());
-                chunk_text = vocab.decode(seq, true);
-                seg.text   = chunk_text;
-            }
+                seg.text = vocab.decode(seq, true);
 
-            if (!forced && align_out != T2_ALIGN_OUT_NONE && !chunk_text.empty()) {
-                const int64_t t_al = t2_time_us();
-                const auto targets = t2_alignment_targets(vocab, chunk_text, language);
-                std::vector<t2_timed_word> timed;
-                std::vector<std::string>   unaligned;
-                std::string                err;
-                t2_align_chunk(ap, targets, enc.ctc_logits.data(), enc.n_enc, hp.n_ctc_vocab, vocab.blank_id,
-                               align_out == T2_ALIGN_OUT_BOUNDARY ? enc.bnd_logits.data() : nullptr, enc.n_mel,
-                               timed, unaligned, err);
-                for (auto & w : timed) {
-                    w.t0 = std::round((word_offset_s + w.t0) * 100.0) / 100.0;
-                    w.t1 = std::round((word_offset_s + w.t1) * 100.0) / 100.0;
-                    ctx->words.push_back(std::move(w));
+                if (align_out != T2_ALIGN_OUT_NONE && !seg.text.empty()) {
+                    const int64_t t_al = t2_time_us();
+                    const auto targets = t2_alignment_targets(vocab, seg.text, language);
+                    std::vector<t2_timed_word> timed;
+                    std::vector<std::string>   unaligned;
+                    std::string                err;
+                    t2_align_chunk(ap, targets, enc[b].ctc_logits.data(), enc[b].n_enc, hp.n_ctc_vocab, vocab.blank_id,
+                                   align_out == T2_ALIGN_OUT_BOUNDARY ? enc[b].bnd_logits.data() : nullptr,
+                                   enc[b].n_mel, timed, unaligned, err);
+                    for (auto & w : timed) {
+                        w.t0 = std::round((word_offset_s + w.t0) * 100.0) / 100.0;
+                        w.t1 = std::round((word_offset_s + w.t1) * 100.0) / 100.0;
+                        ctx->words.push_back(std::move(w));
+                    }
+                    for (auto & u : unaligned) {
+                        ctx->unaligned.push_back(std::move(u));
+                    }
+                    if (!err.empty()) {
+                        errors.push_back(err);
+                    }
+                    ctx->rt.t_align_us += t2_time_us() - t_al;
+                    ctx->rt.n_align++;
                 }
-                for (auto & u : unaligned) {
-                    ctx->unaligned.push_back(std::move(u));
-                }
-                if (!err.empty()) {
-                    errors.push_back(err);
-                }
-                ctx->rt.t_align_us += t2_time_us() - t_al;
-                ctx->rt.n_align++;
             }
-            word_offset_s += n_frames * ap.hop_s;
+            word_offset_s += n_frames[b] * ap.hop_s;
+            ctx->segments.push_back(std::move(seg));
+            if (params.segment_callback && !forced) {
+                if (!params.segment_callback(ctx, (int) ctx->segments.size() - 1, params.segment_user_data)) {
+                    aborted = true;
+                }
+            }
         }
-
-        ctx->segments.push_back(std::move(seg));
         if (params.progress_callback) {
-            params.progress_callback(ctx, (int) (100 * (ic + 1) / chunks.size()), params.progress_user_data);
-        }
-        if (params.segment_callback && !forced) {
-            if (!params.segment_callback(ctx, (int) ctx->segments.size() - 1, params.segment_user_data)) {
-                break;
-            }
+            params.progress_callback(ctx, (int) (100 * (g0 + n_group) / n_chunks), params.progress_user_data);
         }
     }
 

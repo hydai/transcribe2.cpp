@@ -39,6 +39,9 @@ except ImportError:  # pragma: no cover
     sys.exit("the `gguf` package is required: pip install gguf")
 
 ARCH = "cohere_asr_v2"
+# bump when the tensor layout changes (checked by transcribe2.cpp)
+FORMAT_VERSION = 2
+kv_format_key = f"{ARCH}.t2.format_version"
 
 # ---------------------------------------------------------------------------
 # safetensors reading (BF16 aware, without torch)
@@ -293,6 +296,7 @@ def main():
     n_dec_layers = dcfg["num_hidden_layers"]
 
     w.add_name(name)
+    w.add_uint32(kv_format_key, FORMAT_VERSION)
     w.add_file_type(ftype)
     w.add_description("Cohere Transcribe 2 (cohere_asr_v2) converted for transcribe2.cpp")
     kv = lambda k: f"{ARCH}.{k}"  # noqa: E731
@@ -409,14 +413,17 @@ def main():
         s = f"encoder.layers.{i}."
         o = f"enc.blk.{i}."
         for ff in ("1", "2"):
+            f = f"feed_forward{ff}."
             add(o + f"ffn{ff}_norm.weight", take(s + f"norm_feed_forward{ff}.weight"))
-            for pr in ("gate", "up", "down"):
-                add(o + f"ffn{ff}.{pr}.weight", take(s + f"feed_forward{ff}.{pr}_proj.weight"), big=True)
-                add(o + f"ffn{ff}.{pr}.bias", take(s + f"feed_forward{ff}.{pr}_proj.bias"))
+            # gate and up fused: one matmul, then SwiGLU on the two halves
+            add(o + f"ffn{ff}.gate_up.weight",
+                np.concatenate([take(s + f + "gate_proj.weight"), take(s + f + "up_proj.weight")]), big=True)
+            add(o + f"ffn{ff}.gate_up.bias",
+                np.concatenate([take(s + f + "gate_proj.bias"), take(s + f + "up_proj.bias")]))
+            add(o + f"ffn{ff}.down.weight", take(s + f + "down_proj.weight"), big=True)
+            add(o + f"ffn{ff}.down.bias", take(s + f + "down_proj.bias"))
         add(o + "attn_norm.weight", take(s + "norm_self_att.weight"))
-        add(o + "attn.q.weight", take(s + "self_attn.linear_q.weight"), big=True)
-        add(o + "attn.k.weight", take(s + "self_attn.linear_k.weight"), big=True)
-        add(o + "attn.v.weight", take(s + "self_attn.linear_v.weight"), big=True)
+        add(o + "attn.qkv.weight", np.concatenate([take(s + f"self_attn.linear_{x}.weight") for x in "qkv"]), big=True)
         add(o + "attn.o.weight", take(s + "self_attn.linear_out.weight"), big=True)
         add(o + "attn.o.bias", take(s + "self_attn.linear_out.bias"))
         add(o + "attn.q_norm.weight", take(s + "self_attn.q_norm.weight"))
@@ -450,13 +457,20 @@ def main():
         add(o + "attn_norm.weight", take(s + "self_norm.weight"))
         add(o + "cross_norm.weight", take(s + "cross_norm.weight"))
         add(o + "ffn_norm.weight", take(s + "ffn_norm.weight"))
-        for src, dst in (("self_attention", "attn"), ("cross_attention", "cross")):
-            for pr in ("q", "k", "v", "o"):
-                add(o + f"{dst}.{pr}.weight", take(s + f"{src}.{pr}_proj.weight"), big=True)
-            add(o + f"{dst}.q_norm.weight", take(s + f"{src}.q_norm.weight"))
-            add(o + f"{dst}.k_norm.weight", take(s + f"{src}.k_norm.weight"))
-        for pr in ("gate", "up", "down"):
-            add(o + f"ffn.{pr}.weight", take(s + f"ffn.{pr}_proj.weight"), big=True)
+        a = s + "self_attention."
+        add(o + "attn.qkv.weight", np.concatenate([take(a + f"{x}_proj.weight") for x in "qkv"]), big=True)
+        add(o + "attn.o.weight", take(a + "o_proj.weight"), big=True)
+        add(o + "attn.q_norm.weight", take(a + "q_norm.weight"))
+        add(o + "attn.k_norm.weight", take(a + "k_norm.weight"))
+        c = s + "cross_attention."
+        add(o + "cross.q.weight", take(c + "q_proj.weight"), big=True)
+        add(o + "cross.kv.weight", np.concatenate([take(c + "k_proj.weight"), take(c + "v_proj.weight")]), big=True)
+        add(o + "cross.o.weight", take(c + "o_proj.weight"), big=True)
+        add(o + "cross.q_norm.weight", take(c + "q_norm.weight"))
+        add(o + "cross.k_norm.weight", take(c + "k_norm.weight"))
+        add(o + "ffn.gate_up.weight",
+            np.concatenate([take(s + "ffn.gate_proj.weight"), take(s + "ffn.up_proj.weight")]), big=True)
+        add(o + "ffn.down.weight", take(s + "ffn.down_proj.weight"), big=True)
 
     # ---------------- alignment heads ----------------
     L = acfg["word_timestamp_layer"]

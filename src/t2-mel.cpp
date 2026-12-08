@@ -154,6 +154,21 @@ int t2_compute_features(const t2_mel_config & cfg, const float * mel_filters, co
 
     out.assign((size_t) (n_frames * n_mels), 0.0f);
 
+    // the triangular filters are sparse: only multiply their nonzero range
+    std::vector<int> f_lo(n_mels, 0), f_hi(n_mels, 0);
+    for (int b = 0; b < n_mels; ++b) {
+        const float * fb = mel_filters + (size_t) b * n_freq;
+        int lo = 0, hi = n_freq;
+        while (lo < n_freq && fb[lo] == 0.0f) {
+            ++lo;
+        }
+        while (hi > lo && fb[hi - 1] == 0.0f) {
+            --hi;
+        }
+        f_lo[b] = lo;
+        f_hi[b] = hi;
+    }
+
     auto worker = [&](int64_t f0, int64_t f1) {
         fft_plan plan(is_pow2(n_fft) ? n_fft : 2);
         std::vector<std::complex<double>> buf(n_fft);
@@ -191,7 +206,7 @@ int t2_compute_features(const t2_mel_config & cfg, const float * mel_filters, co
             for (int b = 0; b < n_mels; ++b) {
                 const float * fb  = mel_filters + (size_t) b * n_freq;
                 double        acc = 0.0;
-                for (int m = 0; m < n_freq; ++m) {
+                for (int m = f_lo[b]; m < f_hi[b]; ++m) {
                     acc += (double) fb[m] * power[m];
                 }
                 o[b] = std::log((float) acc + cfg.log_guard);
