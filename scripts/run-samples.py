@@ -18,7 +18,35 @@ import os
 import subprocess
 import sys
 import tempfile
+import unicodedata
 from collections import defaultdict
+
+CER_LANGS = {"zh", "ja", "ko"}
+
+
+def normalize(text):
+    text = unicodedata.normalize("NFKC", text).lower()
+    text = "".join(" " if unicodedata.category(c)[0] in "PS" else c for c in text)
+    return " ".join(text.split())
+
+
+def edit_distance(a, b):
+    prev = list(range(len(b) + 1))
+    for i, x in enumerate(a, 1):
+        cur = [i] + [0] * len(b)
+        for j, y in enumerate(b, 1):
+            cur[j] = min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (x != y))
+        prev = cur
+    return prev[-1]
+
+
+def error_units(lang, hyp, ref):
+    hyp, ref = normalize(hyp), normalize(ref)
+    if lang in CER_LANGS:
+        hyp, ref = list(hyp.replace(" ", "")), list(ref.replace(" ", ""))
+    else:
+        hyp, ref = hyp.split(), ref.split()
+    return edit_distance(hyp, ref), len(ref)
 
 
 def run_cli(cli, model, files, language, mode, timestamps, extra):
@@ -67,6 +95,8 @@ def main():
 
     ts_kinds = [t for t in args.timestamps.split(",") if t and t != "none"]
     totals = defaultdict(lambda: [0, 0])
+    wer = defaultdict(lambda: [0, 0])      # vs the ground truth (FLEURS) transcript
+    wer_ref = defaultdict(lambda: [0, 0])  # transformers' output vs the ground truth
     failures = []
     for mode in args.modes.split(","):
         for lang, samples in sorted(by_lang.items()):
@@ -79,6 +109,12 @@ def main():
                     ref = s["outputs"][mode]
                     got = out[f]
                     if kind == kinds[0]:
+                        e, n = error_units(lang, got["text"], s["reference"])
+                        wer[mode][0] += e
+                        wer[mode][1] += n
+                        e, n = error_units(lang, ref["transcript"], s["reference"])
+                        wer_ref[mode][0] += e
+                        wer_ref[mode][1] += n
                         ok = got["text"] == ref["transcript"]
                         totals["transcript"][0] += ok
                         totals["transcript"][1] += 1
@@ -112,6 +148,11 @@ def main():
     print()
     for k, (good, n) in totals.items():
         print(f"{k:<22} {good:5d} / {n:5d}  ({100.0 * good / max(n, 1):.1f}%)")
+    for mode in wer:
+        e, n = wer[mode]
+        er, nr = wer_ref[mode]
+        print(f"WER/CER [{mode}] vs FLEURS references: {100.0 * e / max(n, 1):.2f}%  "
+              f"(transformers: {100.0 * er / max(nr, 1):.2f}%)")
     return 0 if totals["transcript"][0] == totals["transcript"][1] else 1
 
 

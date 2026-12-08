@@ -1,3 +1,4 @@
+#define _USE_MATH_DEFINES
 #include "t2-audio.h"
 
 #include "t2-common.h"

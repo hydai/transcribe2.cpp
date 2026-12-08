@@ -10,6 +10,7 @@ if (NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
 
+option(BUILD_SHARED_LIBS "build shared libraries" OFF)
 option(T2_BUILD_TOOLS "transcribe2: build the command line tools" ON)
 option(T2_BUILD_TESTS "transcribe2: build the tests"              ON)
 option(T2_ALL_WARNINGS "transcribe2: enable compiler warnings"    ON)

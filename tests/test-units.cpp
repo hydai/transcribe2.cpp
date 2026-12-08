@@ -1,3 +1,4 @@
+#define _USE_MATH_DEFINES
 // unit tests for the model-independent parts of transcribe2
 #include "t2-align.h"
 #include "t2-audio.h"
