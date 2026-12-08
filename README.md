@@ -27,26 +27,31 @@ cmake --build build -j
 ```
 
 其他後端沿用 ggml 的 CMake 選項，例如 `-DGGML_CUDA=ON`、`-DGGML_VULKAN=ON`。
-產生的執行檔在 `build/bin/`：`transcribe2-cli`、`transcribe2-quantize`、`transcribe2-bench`、`transcribe2-simple`。
+產生的執行檔在 `build/bin/`：`transcribe2-cli`、`transcribe2-convert`、`transcribe2-quantize`、`transcribe2-bench`、`transcribe2-simple`。
 
 ## 模型轉檔
 
-轉檔只需要 Python（numpy + gguf），執行期不需要：
+`transcribe2-convert`（C++）直接讀取 Hugging Face 的 safetensors、config 與 tokenizer.json，**完全不需要 Python**：
 
 ```bash
-uv venv --python=3.12 .venv && source .venv/bin/activate
-uv pip install numpy gguf            # 轉檔所需；驗證工具另需 scripts/requirements.txt
-
 hf download CohereLabs/cohere-transcribe-2.0-nano --local-dir models/cohere-transcribe-2.0-nano
-python scripts/convert-hf-to-gguf.py models/cohere-transcribe-2.0-nano --outtype f16 \
-    -o models/cohere-transcribe-2.0-nano-f16.gguf
+./build/bin/transcribe2-convert models/cohere-transcribe-2.0-nano \
+    models/cohere-transcribe-2.0-nano-f16.gguf f16        # f32 | f16 | bf16 | q8_0
 
-# 再量化（C++ 工具，支援 k-quants）
+# 再量化（支援 k-quants）
 ./build/bin/transcribe2-quantize models/cohere-transcribe-2.0-nano-f16.gguf \
     models/cohere-transcribe-2.0-nano-q8_0.gguf q8_0
 ```
 
-`--outtype` 可選 `f32`、`f16`、`bf16`、`q8_0`；`transcribe2-quantize` 另支援
+也可以用等價的 Python 轉檔器（兩者輸出的張量逐位元相同，僅 STFT window 有 1 ulp 的差異）：
+
+```bash
+uv venv --python=3.12 .venv && source .venv/bin/activate && uv pip install numpy gguf
+python scripts/convert-hf-to-gguf.py models/cohere-transcribe-2.0-nano --outtype f16 \
+    -o models/cohere-transcribe-2.0-nano-f16.gguf
+```
+
+轉檔器支援 `f32`、`f16`、`bf16`、`q8_0`；`transcribe2-quantize` 另支援
 `q6_k q5_k q5_0 q5_1 q4_k q4_0 q4_1 q3_k`。
 
 | 模型 | f16 | q8_0 | q5_k | q4_k |
@@ -158,7 +163,7 @@ src/
   t2-tokenizer.*        BPE（byte fallback）、SentencePiece charsmap 正規化
   t2-align.*            CTC forced alignment、word boundary 動態規劃、跨段對齊
   t2-unicode.*          NFKC / casefold / Unicode 類別 / grapheme（utf8proc）
-tools/                  cli、quantize、bench
+tools/                  cli、convert（HF → GGUF）、quantize、bench
 scripts/                轉檔與驗證工具
 tests/                  單元測試（ctest）
 third_party/utf8proc    子模組
