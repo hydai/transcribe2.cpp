@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 The transcribe2.cpp Authors
 #define _USE_MATH_DEFINES
 #include "t2-mel.h"
 

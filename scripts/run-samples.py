@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 The transcribe2.cpp Authors
 """
 Validate transcribe2.cpp against the reference outputs that ship with the
 official checkpoints (`tests/samples.json`: two FLEURS clips per language,

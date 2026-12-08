@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 The transcribe2.cpp Authors
 #include "t2-align.h"
 
 #include "t2-common.h"

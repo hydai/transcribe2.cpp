@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 The transcribe2.cpp Authors
 """
 Convert a Cohere Transcribe 2 checkpoint (Hugging Face layout:
 `CohereLabs/cohere-transcribe-2.0` or `CohereLabs/cohere-transcribe-2.0-nano`)

@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 The transcribe2.cpp Authors
 """
 Compare the tensors dumped by transcribe2.cpp (T2_DUMP_DIR=...) with the
 reference dumped by scripts/reference.py.

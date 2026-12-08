@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 The transcribe2.cpp Authors
 """
 Run the official `transformers` implementation of Cohere Transcribe 2 and dump
 reference outputs / intermediate tensors, used to validate transcribe2.cpp.

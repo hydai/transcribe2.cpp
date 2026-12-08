@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 The transcribe2.cpp Authors
 // BPE tokenizers of Cohere Transcribe 2 (SentencePiece-style pieces with byte fallback)
 #pragma once
 

@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 The transcribe2.cpp Authors
 """Reference forced alignment with transformers (one text per audio, any length)."""
 import argparse
 import json

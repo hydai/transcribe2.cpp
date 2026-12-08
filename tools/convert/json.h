@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 The transcribe2.cpp Authors
 // Minimal JSON parser (enough for config.json, tokenizer.json and safetensors headers)
 #pragma once
 

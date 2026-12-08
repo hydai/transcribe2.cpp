@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 The transcribe2.cpp Authors
 // transcribe2-cli: transcribe audio files with Cohere Transcribe 2
 #include "transcribe2.h"
 

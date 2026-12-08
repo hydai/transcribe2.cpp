@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 The transcribe2.cpp Authors
 // word timestamps: CTC forced alignment + word boundary refinement
 // (transformers' CohereAsrV2Processor.align_word_timestamps)
 #pragma once

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 The transcribe2.cpp Authors
 #define _USE_MATH_DEFINES
 // unit tests for the model-independent parts of transcribe2
 #include "t2-align.h"

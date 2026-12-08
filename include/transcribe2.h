@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 The transcribe2.cpp Authors
 // transcribe2.cpp — C/C++ inference for Cohere Transcribe 2 (cohere_asr_v2)
 //
 // Typical use:

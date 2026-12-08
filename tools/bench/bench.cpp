@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 The transcribe2.cpp Authors
 // transcribe2-bench: time transcription (after a warm-up run)
 #include "transcribe2.h"
 

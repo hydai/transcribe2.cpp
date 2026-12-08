@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 The transcribe2.cpp Authors
 // transcribe2-convert: Hugging Face checkpoint (safetensors + configs + tokenizers) -> GGUF, without Python.
 //
 //   transcribe2-convert models/cohere-transcribe-2.0-nano models/cohere-transcribe-2.0-nano-f16.gguf [f16]

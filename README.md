@@ -172,4 +172,7 @@ ggml/                   子模組
 
 ## 授權
 
-模型權重為 Apache 2.0（Cohere）。ggml 與 utf8proc 為 MIT 授權。
+本專案以 [Apache License 2.0](LICENSE) 授權。
+
+第三方元件：[ggml](https://github.com/ggml-org/ggml)（MIT）、[utf8proc](https://github.com/JuliaStrings/utf8proc)（MIT，Unicode 資料表依 Unicode License）。
+Cohere Transcribe 2 的模型權重由 Cohere 以 Apache 2.0 釋出。

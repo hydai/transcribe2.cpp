@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 The transcribe2.cpp Authors
 // Minimal use of the transcribe2 C API:
 //   simple MODEL.gguf AUDIO [LANG]
 #include "transcribe2.h"

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 The transcribe2.cpp Authors
 // audio input: file decoding, resampling and long-audio chunking
 #pragma once
 

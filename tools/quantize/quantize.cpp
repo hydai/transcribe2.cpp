@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 The transcribe2.cpp Authors
 // transcribe2-quantize: re-quantize the large weight matrices of a transcribe2 GGUF model
 //
 //   transcribe2-quantize cohere-transcribe-2.0-f16.gguf cohere-transcribe-2.0-q8_0.gguf q8_0
