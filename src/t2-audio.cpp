@@ -290,6 +290,12 @@ std::vector<float> t2_resample(const std::vector<float> & in, int sr_in, int sr_
 }
 
 bool t2_load_audio(const std::string & path, int sample_rate, std::vector<float> & mono, std::string & err) {
+    if (FILE * f = fopen(path.c_str(), "rb")) {
+        fclose(f);
+    } else {
+        err = "cannot open " + path;
+        return false;
+    }
     int sr = 0;
     std::string err_wav;
     if (t2_read_wav(path, mono, sr, err_wav)) {
