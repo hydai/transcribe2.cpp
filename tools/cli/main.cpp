@@ -204,16 +204,25 @@ struct cue {
     std::string text;
 };
 
-// group timed words into subtitle cues (<= 42 characters or a pause / punctuation)
+// group timed words into subtitle cues: at most ~42 characters, split at pauses and, when the cue is
+// long enough, after sentence-final punctuation
 static std::vector<cue> make_cues(t2_context * ctx, bool no_space) {
+    const size_t max_chars = no_space ? 24 : 42;
     std::vector<cue> cues;
     const int n = t2_full_n_words(ctx);
     cue cur{ 0, 0, "" };
+    auto chars = [](const std::string & s) {
+        size_t c = 0;
+        for (unsigned char ch : s) {
+            c += (ch & 0xC0) != 0x80;
+        }
+        return c;
+    };
     for (int i = 0; i < n; ++i) {
         const std::string w  = t2_full_get_word_text(ctx, i);
         const double      t0 = t2_full_get_word_t0(ctx, i);
         const double      t1 = t2_full_get_word_t1(ctx, i);
-        if (!cur.text.empty() && (cur.text.size() + w.size() > 42 || t0 - cur.t1 > 1.0)) {
+        if (!cur.text.empty() && (chars(cur.text) + chars(w) + 1 > max_chars || t0 - cur.t1 > 0.8)) {
             cues.push_back(cur);
             cur.text.clear();
         }
@@ -224,8 +233,10 @@ static std::vector<cue> make_cues(t2_context * ctx, bool no_space) {
         }
         cur.text += w;
         cur.t1 = t1;
-        const char last = w.empty() ? 0 : w.back();
-        if (last == '.' || last == '?' || last == '!') {
+        const std::string end3 = w.size() >= 3 ? w.substr(w.size() - 3) : "";
+        const bool sentence_end = (!w.empty() && strchr(".?!", w.back())) || end3 == "\xE3\x80\x82" /* 。 */ ||
+                                  end3 == "\xEF\xBC\x9F" /* ？ */ || end3 == "\xEF\xBC\x81" /* ！ */;
+        if (sentence_end && chars(cur.text) >= max_chars / 2) {
             cues.push_back(cur);
             cur.text.clear();
         }

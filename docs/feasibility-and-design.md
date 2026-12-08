@@ -191,3 +191,50 @@ for (int i = 0; i < t2_full_n_words(ctx); ++i) { ... }
 8. 字詞時間戳（CTC 頭 + forced alignment + boundary 頭 + DP）
 9. 效能：Metal / 多執行緒、量化工具、benchmark
 10. 測試（samples.json 回歸測試）與文件
+
+## 4. 實作結果與設計調整
+
+以下是實作過程中相對於原始設計的調整與實測結果。
+
+### 4.1 與原設計不同之處
+
+* **融合投影權重（GGUF 格式 v2）**：轉檔時把 encoder / decoder self-attention 的 q/k/v、SwiGLU 的
+  gate/up、cross-attention 的 k/v 各自拼成一個矩陣，減少 kernel 數量（decoder 每步約 28 個 kernel/層）。
+  載入時檢查 `cohere_asr_v2.t2.format_version`，舊格式會提示重新轉檔。
+* **多段平行解碼**：長音訊切出的各段（每段 ≤ 35 s）以 batch 方式同步解碼（預設最多 8 段），每段有自己的
+  cross-attention K/V 與 self-attention cache slot，長度不同的段以 mask 處理。decoder 在 GPU 上主要受
+  kernel 啟動延遲限制，平行解碼讓 98.6 秒音訊的解碼步數從 269 降到 101。
+* **flash attention**：在後端支援的形狀上使用（以 `ggml_backend_supports_op` 實測判斷），KV cache 用 F16；
+  否則退回 `mul_mat + soft_max`，V cache 改存轉置版本。Metal 不支援 head_dim 160，因此 2B encoder 一律走一般路徑。
+* **depthwise conv**：subsampling 的 2D depthwise conv 以 channel-contiguous（CWHN）排列直接計算，
+  kernel 在轉檔時存成 channel 優先；conformer 的 1D depthwise conv 用 `ggml_ssm_conv`。
+* **CPU 後端**：在 macOS 上搭配 ggml 的 BLAS（Accelerate）後端處理大型矩陣乘法，比純 ggml CPU 快約 5 倍；
+  執行緒預設為效能核心數（M5 Max 為 6），開到全部 18 核反而大幅變慢。
+
+### 4.2 數值驗證
+
+| 項目 | 結果 |
+| --- | --- |
+| mel 特徵（含 dither） | 相對 RMS 誤差 2e-6（`torch.randn` 逐位元重現） |
+| encoder 各層（Nano f32 CPU） | 相對 RMS 誤差 ≤ 3e-5 |
+| decoder logits（teacher forcing） | 相對 RMS 誤差 8e-7 |
+| samples.json（Nano f32 CPU） | 轉錄 56/56、時間戳 953/953 × 2 完全相同 |
+| samples.json（2B f16 Metal） | 轉錄 56/56 相同、時間戳 100% 在 20 ms 內 |
+| 長音訊 / 多語 / 強制對齊 | 切點、文字、字詞時間戳與 transformers 相同 |
+
+Metal 上的 F32 權重仍有約 1e-3 的相對誤差：ggml-metal 的矩陣乘法內部以 half 精度累積輸入，屬預期行為。
+
+### 4.3 效能（Apple M5 Max，98.6 s 音訊）
+
+| 模型 | Metal RTFx | CPU RTFx |
+| --- | ---: | ---: |
+| 2B f16 / q8_0 | 220 / 230 | 22 / 24 |
+| Nano f16 / q8_0 | 440 / 509 | 79 / 90 |
+
+2B 在 Metal 上每段 35 s 的 encoder 約 82 ms（約 20 TFLOPS，使用 Metal tensor API），decoder 每步約 1.8 ms。
+
+### 4.4 尚未實作 / 可再改進
+
+* beam search（官方預設為 greedy；時間戳也只支援 greedy）。
+* 串流辨識（模型本身不支援原生串流；可在外部以 VAD 切段後呼叫）。
+* encoder 多段批次計算、decoder 的 graph 重用以進一步降低 GPU kernel 啟動開銷。
