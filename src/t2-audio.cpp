@@ -1,0 +1,371 @@
+#include "t2-audio.h"
+
+#include "t2-common.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <limits>
+
+#if defined(_WIN32)
+#    define t2_popen  _popen
+#    define t2_pclose _pclose
+#else
+#    define t2_popen  popen
+#    define t2_pclose pclose
+#endif
+
+// ---------------------------------------------------------------------------
+// WAV
+// ---------------------------------------------------------------------------
+
+static uint16_t rd_u16(const uint8_t * p) {
+    return (uint16_t) (p[0] | (p[1] << 8));
+}
+
+static uint32_t rd_u32(const uint8_t * p) {
+    return (uint32_t) p[0] | ((uint32_t) p[1] << 8) | ((uint32_t) p[2] << 16) | ((uint32_t) p[3] << 24);
+}
+
+bool t2_read_wav(const std::string & path, std::vector<float> & mono, int & sample_rate, std::string & err) {
+    FILE * f = fopen(path.c_str(), "rb");
+    if (!f) {
+        err = "cannot open " + path;
+        return false;
+    }
+    std::vector<uint8_t> buf;
+    {
+        fseek(f, 0, SEEK_END);
+        long size = ftell(f);
+        fseek(f, 0, SEEK_SET);
+        if (size < 12) {
+            fclose(f);
+            err = "file too small to be a WAV file";
+            return false;
+        }
+        buf.resize((size_t) size);
+        size_t n = fread(buf.data(), 1, buf.size(), f);
+        fclose(f);
+        buf.resize(n);
+    }
+    if (buf.size() < 12 || memcmp(buf.data(), "RIFF", 4) != 0 || memcmp(buf.data() + 8, "WAVE", 4) != 0) {
+        err = "not a RIFF/WAVE file";
+        return false;
+    }
+
+    uint16_t fmt_tag = 0, channels = 0, bits = 0, block_align = 0;
+    uint32_t rate = 0;
+    const uint8_t * data = nullptr;
+    size_t data_size = 0;
+
+    size_t pos = 12;
+    while (pos + 8 <= buf.size()) {
+        const uint8_t * ck = buf.data() + pos;
+        uint32_t ck_size = rd_u32(ck + 4);
+        size_t body = pos + 8;
+        size_t avail = buf.size() - body;
+        if (memcmp(ck, "fmt ", 4) == 0) {
+            if (ck_size < 16 || avail < 16) {
+                err = "truncated fmt chunk";
+                return false;
+            }
+            fmt_tag     = rd_u16(ck + 8);
+            channels    = rd_u16(ck + 10);
+            rate        = rd_u32(ck + 12);
+            block_align = rd_u16(ck + 20);
+            bits        = rd_u16(ck + 22);
+            if (fmt_tag == 0xFFFE && ck_size >= 40 && avail >= 40) {
+                fmt_tag = rd_u16(ck + 8 + 24); // sub-format GUID starts with the format tag
+            }
+        } else if (memcmp(ck, "data", 4) == 0) {
+            data      = buf.data() + body;
+            // streaming writers may leave the size at 0 / 0xFFFFFFFF
+            data_size = (ck_size == 0 || ck_size > avail) ? avail : ck_size;
+            break;
+        }
+        pos = body + ck_size + (ck_size & 1);
+    }
+    if (!data || channels == 0 || rate == 0) {
+        err = "missing fmt or data chunk";
+        return false;
+    }
+    const bool is_pcm   = fmt_tag == 1;
+    const bool is_float = fmt_tag == 3;
+    if (!(is_pcm && (bits == 8 || bits == 16 || bits == 24 || bits == 32)) && !(is_float && (bits == 32 || bits == 64))) {
+        err = t2_format("unsupported WAV encoding (format %u, %u bits)", fmt_tag, bits);
+        return false;
+    }
+    const size_t bytes = bits / 8;
+    const size_t frame = block_align ? block_align : bytes * channels;
+    const size_t n_frames = data_size / frame;
+
+    mono.assign(n_frames, 0.0f);
+    for (size_t i = 0; i < n_frames; ++i) {
+        double acc = 0.0;
+        for (size_t c = 0; c < channels; ++c) {
+            const uint8_t * p = data + i * frame + c * bytes;
+            double v = 0.0;
+            if (is_float) {
+                if (bits == 32) {
+                    float x;
+                    memcpy(&x, p, 4);
+                    v = x;
+                } else {
+                    double x;
+                    memcpy(&x, p, 8);
+                    v = x;
+                }
+            } else if (bits == 8) {
+                v = ((int) p[0] - 128) / 128.0;
+            } else if (bits == 16) {
+                v = (int16_t) rd_u16(p) / 32768.0;
+            } else if (bits == 24) {
+                int32_t x = (int32_t) ((uint32_t) p[0] << 8 | (uint32_t) p[1] << 16 | (uint32_t) p[2] << 24) >> 8;
+                v = x / 8388608.0;
+            } else {
+                v = (int32_t) rd_u32(p) / 2147483648.0;
+            }
+            acc += v;
+        }
+        mono[i] = (float) (acc / channels);
+    }
+    sample_rate = (int) rate;
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// ffmpeg
+// ---------------------------------------------------------------------------
+
+static std::string shell_quote(const std::string & s) {
+#if defined(_WIN32)
+    std::string r = "\"";
+    for (char c : s) {
+        if (c == '"') {
+            r += "\\\"";
+        } else {
+            r += c;
+        }
+    }
+    return r + "\"";
+#else
+    std::string r = "'";
+    for (char c : s) {
+        if (c == '\'') {
+            r += "'\\''";
+        } else {
+            r += c;
+        }
+    }
+    return r + "'";
+#endif
+}
+
+bool t2_read_audio_ffmpeg(const std::string & path, int sample_rate, std::vector<float> & mono, std::string & err) {
+    std::string cmd = "ffmpeg -nostdin -hide_banner -loglevel error -i " + shell_quote(path) +
+                      " -f f32le -acodec pcm_f32le -ac 1 -ar " + std::to_string(sample_rate) + " -";
+    FILE * p = t2_popen(cmd.c_str(), "r");
+    if (!p) {
+        err = "failed to run ffmpeg";
+        return false;
+    }
+    mono.clear();
+    std::vector<float> buf(1 << 16);
+    size_t n;
+    while ((n = fread(buf.data(), sizeof(float), buf.size(), p)) > 0) {
+        mono.insert(mono.end(), buf.begin(), buf.begin() + n);
+    }
+    int rc = t2_pclose(p);
+    if (rc != 0 || mono.empty()) {
+        err = "ffmpeg could not decode " + path + " (is ffmpeg installed?)";
+        return false;
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// resampling: Kaiser-windowed sinc
+// ---------------------------------------------------------------------------
+
+static double bessel_i0(double x) {
+    double sum = 1.0, term = 1.0, k = 1.0;
+    const double q = x * x / 4.0;
+    while (term > 1e-12 * sum) {
+        term *= q / (k * k);
+        sum += term;
+        k += 1.0;
+    }
+    return sum;
+}
+
+std::vector<float> t2_resample(const std::vector<float> & in, int sr_in, int sr_out) {
+    if (sr_in == sr_out || in.empty() || sr_in <= 0 || sr_out <= 0) {
+        return in;
+    }
+    // polyphase windowed-sinc: output j sits at input position j * M / L
+    int64_t g = sr_in, b = sr_out;
+    while (b) {
+        const int64_t t = g % b;
+        g = b;
+        b = t;
+    }
+    const int64_t L = sr_out / g;
+    const int64_t M = sr_in / g;
+
+    const double ratio  = (double) sr_out / sr_in;
+    const double scale  = std::min(1.0, ratio);
+    const double cutoff = 0.97 * scale; // relative to the input Nyquist frequency
+    const int    zc     = 32;           // zero crossings on each side, at the lower rate
+    const double width  = zc / scale;   // half filter length in input samples
+    const double beta   = 8.6;
+    const double i0b    = bessel_i0(beta);
+    const int    n_taps = 2 * (int) std::ceil(width) + 1;
+    const int    half   = n_taps / 2;
+
+    auto kernel = [&](double x) {
+        const double r = x / width;
+        if (r <= -1.0 || r >= 1.0) {
+            return 0.0;
+        }
+        const double win  = bessel_i0(beta * std::sqrt(1.0 - r * r)) / i0b;
+        const double arg  = M_PI * x * cutoff;
+        const double sinc = std::fabs(arg) < 1e-12 ? 1.0 : std::sin(arg) / arg;
+        return sinc * win * cutoff;
+    };
+
+    // one normalized filter per phase (phase p: fractional offset p / L)
+    const bool use_table = L <= 4096;
+    std::vector<float> table;
+    if (use_table) {
+        table.resize((size_t) (L * n_taps));
+        for (int64_t p = 0; p < L; ++p) {
+            const double frac = (double) p / L;
+            double sum = 0.0;
+            for (int k = 0; k < n_taps; ++k) {
+                const double w = kernel(frac - (k - half));
+                table[(size_t) (p * n_taps + k)] = (float) w;
+                sum += w;
+            }
+            for (int k = 0; k < n_taps; ++k) {
+                table[(size_t) (p * n_taps + k)] = (float) (table[(size_t) (p * n_taps + k)] / sum);
+            }
+        }
+    }
+
+    const int64_t n_in  = (int64_t) in.size();
+    const int64_t n_out = (int64_t) ((n_in * L) / M);
+    std::vector<float> out((size_t) n_out);
+    std::vector<float> taps(n_taps);
+    for (int64_t j = 0; j < n_out; ++j) {
+        const int64_t num  = j * M;
+        const int64_t base = num / L;   // integer input position
+        const int64_t p    = num % L;   // phase
+        const float * w;
+        if (use_table) {
+            w = table.data() + p * n_taps;
+        } else {
+            double sum = 0.0;
+            const double frac = (double) p / L;
+            for (int k = 0; k < n_taps; ++k) {
+                taps[k] = (float) kernel(frac - (k - half));
+                sum += taps[k];
+            }
+            for (int k = 0; k < n_taps; ++k) {
+                taps[k] = (float) (taps[k] / sum);
+            }
+            w = taps.data();
+        }
+        double acc = 0.0;
+        for (int k = 0; k < n_taps; ++k) {
+            const int64_t i = base + k - half;
+            if (i >= 0 && i < n_in) {
+                acc += (double) w[k] * in[(size_t) i];
+            }
+        }
+        out[(size_t) j] = (float) acc;
+    }
+    return out;
+}
+
+bool t2_load_audio(const std::string & path, int sample_rate, std::vector<float> & mono, std::string & err) {
+    int sr = 0;
+    std::string err_wav;
+    if (t2_read_wav(path, mono, sr, err_wav)) {
+        if (sr != sample_rate) {
+            T2_LOG_INFO("%s: resampling %s from %d Hz to %d Hz\n", __func__, path.c_str(), sr, sample_rate);
+            mono = t2_resample(mono, sr, sample_rate);
+        }
+        return true;
+    }
+    std::string err_ff;
+    if (t2_read_audio_ffmpeg(path, sample_rate, mono, err_ff)) {
+        return true;
+    }
+    err = "failed to read " + path + ": " + err_wav + "; " + err_ff;
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+// chunking (CohereAsrFeatureExtractor._split_audio_chunks_energy)
+// ---------------------------------------------------------------------------
+
+static int64_t find_split_point_energy(const float * x, int64_t start, int64_t end, int win) {
+    const int64_t len = end - start;
+    if (len <= win) {
+        return (start + end) / 2;
+    }
+    double  min_energy = std::numeric_limits<double>::infinity();
+    int64_t quietest   = start;
+    const int64_t upper = len - win;
+    for (int64_t i = 0; i < upper; i += win) {
+        double acc = 0.0;
+        for (int64_t k = 0; k < win; ++k) {
+            const double v = x[start + i + k];
+            acc += v * v;
+        }
+        const double energy = std::sqrt(acc / win);
+        if (energy < min_energy) {
+            min_energy = energy;
+            quietest   = start + i;
+        }
+    }
+    return quietest;
+}
+
+std::vector<t2_chunk> t2_split_audio(const float * pcm, int64_t n, int sample_rate, float max_clip_s, float overlap_s,
+                                     int min_energy_window, bool & chunked) {
+    std::vector<t2_chunk> chunks;
+    chunked = false;
+    const double fast_path_s = std::max(0.0, (double) max_clip_s - (double) overlap_s);
+    if ((double) n / sample_rate <= fast_path_s) {
+        chunks.push_back({ 0, n });
+        return chunks;
+    }
+    chunked = true;
+    const int64_t chunk_size = std::max<int64_t>(1, (int64_t) std::llround((double) max_clip_s * sample_rate));
+    const int64_t context    = std::max<int64_t>(1, (int64_t) std::llround((double) overlap_s * sample_rate));
+    if (n <= chunk_size) {
+        chunks.push_back({ 0, n });
+        return chunks;
+    }
+    int64_t idx = 0;
+    while (idx < n) {
+        if (idx + chunk_size >= n) {
+            chunks.push_back({ idx, n });
+            break;
+        }
+        const int64_t search_start = std::max(idx, idx + chunk_size - context);
+        const int64_t search_end   = std::min(idx + chunk_size, n);
+        int64_t split;
+        if (search_end <= search_start) {
+            split = idx + chunk_size;
+        } else {
+            split = find_split_point_energy(pcm, search_start, search_end, min_energy_window);
+        }
+        split = std::max(idx + 1, std::min(split, n));
+        chunks.push_back({ idx, split });
+        idx = split;
+    }
+    return chunks;
+}

@@ -391,11 +391,14 @@ def main():
     p = "encoder.pre_encode."
     add("enc.sub.conv0.weight", take(p + "conv.0.weight"))
     add("enc.sub.conv0.bias", take(p + "conv.0.bias"))
-    add("enc.sub.dw1.weight", take(p + "conv.2.weight"))
+    # depthwise kernels (C, 1, KH, KW) stored channel-fastest (KH, KW, C) == ggml [C, KW, KH], the layout
+    # ggml_conv_2d_dw_direct needs for channel-contiguous (CWHN) inputs
+    dw = lambda t: np.transpose(t[:, 0, :, :], (1, 2, 0))  # noqa: E731
+    add("enc.sub.dw1.weight", dw(take(p + "conv.2.weight")))
     add("enc.sub.dw1.bias", take(p + "conv.2.bias"))
     add("enc.sub.pw1.weight", take(p + "conv.3.weight")[:, :, 0, 0])
     add("enc.sub.pw1.bias", take(p + "conv.3.bias"))
-    add("enc.sub.dw2.weight", take(p + "conv.5.weight"))
+    add("enc.sub.dw2.weight", dw(take(p + "conv.5.weight")))
     add("enc.sub.dw2.bias", take(p + "conv.5.bias"))
     add("enc.sub.pw2.weight", take(p + "conv.6.weight")[:, :, 0, 0])
     add("enc.sub.pw2.bias", take(p + "conv.6.bias"))
