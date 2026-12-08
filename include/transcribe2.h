@@ -83,6 +83,8 @@ struct t2_full_params {
     enum t2_transcript_mode transcript_mode;
     enum t2_timestamps      timestamps;
     int                     max_length;      // max decoder length incl. the prompt (<= 0: model default, 512)
+    int                     beam_size;       // <= 1: greedy decoding (the official default), else beam search
+    float                   length_penalty;  // beam search: score / generated_length^length_penalty (1.0)
     bool                    dither;          // feature-extractor dither, as transformers does (deterministic)
     int                     n_threads;       // <= 0: context default
 

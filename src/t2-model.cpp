@@ -705,7 +705,7 @@ static ggml_tensor * conv1d_taps(ggml_context * ctx, ggml_tensor * x, ggml_tenso
 }
 
 static bool build_encoder(ggml_context * ctx, const t2_runtime & rt, const t2_model & model, int n_mel,
-                          int align_outputs, int slot, bool dump, enc_graph & g) {
+                          int align_outputs, int slot, int n_slots, bool dump, enc_graph & g) {
     const auto & hp = model.hp;
     g.gf = ggml_new_graph_custom(ctx, T2_MAX_NODES, false);
 
@@ -817,12 +817,15 @@ static bool build_encoder(ggml_context * ctx, const t2_runtime & rt, const t2_mo
 
             ggml_tensor * ck = rt.cross_k[il];
             ggml_tensor * cv = rt.cross_v[il];
-            ggml_build_forward_expand(g.gf, ggml_cpy(ctx, k, ggml_view_2d(ctx, ck, nc, n_enc, ck->nb[1], slot * ck->nb[2])));
-            if (rt.fa_dec) {
-                ggml_build_forward_expand(g.gf, ggml_cpy(ctx, v, ggml_view_2d(ctx, cv, nc, n_enc, cv->nb[1], slot * cv->nb[2])));
-            } else {
-                ggml_build_forward_expand(g.gf, ggml_cpy(ctx, ggml_transpose(ctx, v),
-                                                         ggml_view_2d(ctx, cv, n_enc, nc, cv->nb[1], slot * cv->nb[2])));
+            // the same K/V into every slot of [slot, slot + n_slots) (the beams of one chunk)
+            for (int s = slot; s < slot + n_slots; ++s) {
+                ggml_build_forward_expand(g.gf, ggml_cpy(ctx, k, ggml_view_2d(ctx, ck, nc, n_enc, ck->nb[1], s * ck->nb[2])));
+                if (rt.fa_dec) {
+                    ggml_build_forward_expand(g.gf, ggml_cpy(ctx, v, ggml_view_2d(ctx, cv, nc, n_enc, cv->nb[1], s * cv->nb[2])));
+                } else {
+                    ggml_build_forward_expand(g.gf, ggml_cpy(ctx, ggml_transpose(ctx, v),
+                                                             ggml_view_2d(ctx, cv, n_enc, nc, cv->nb[1], s * cv->nb[2])));
+                }
             }
         }
     }
@@ -886,11 +889,12 @@ static std::vector<float> tensor_to_vec(ggml_tensor * t) {
 }
 
 bool t2_encode(t2_runtime & rt, const t2_model & model, const float * mel, int n_frames, int align_outputs, int slot,
-               t2_encoder_out & out) {
+               int n_slots, t2_encoder_out & out) {
     const int64_t t_start = t2_time_us();
     const bool    dump    = t2_dump_dir() != nullptr;
-    if (slot >= rt.n_seq_max) {
-        T2_LOG_ERROR("%s: slot %d out of range\n", __func__, slot);
+    n_slots = std::max(1, n_slots);
+    if (slot + n_slots > rt.n_seq_max) {
+        T2_LOG_ERROR("%s: slots %d..%d out of range\n", __func__, slot, slot + n_slots - 1);
         return false;
     }
 
@@ -898,7 +902,7 @@ bool t2_encode(t2_runtime & rt, const t2_model & model, const float * mel, int n
     ggml_context *   ctx = ggml_init(ip);
 
     enc_graph g;
-    if (!build_encoder(ctx, rt, model, n_frames, align_outputs, slot, dump, g)) {
+    if (!build_encoder(ctx, rt, model, n_frames, align_outputs, slot, n_slots, dump, g)) {
         ggml_free(ctx);
         return false;
     }
@@ -923,8 +927,8 @@ bool t2_encode(t2_runtime & rt, const t2_model & model, const float * mel, int n
         return false;
     }
 
-    if (slot >= 0) {
-        rt.n_enc[slot] = g.n_enc;
+    for (int s = slot; slot >= 0 && s < slot + n_slots; ++s) {
+        rt.n_enc[s] = g.n_enc;
     }
     out.n_enc = g.n_enc;
     out.n_mel = n_frames;
@@ -1162,4 +1166,51 @@ bool t2_decode(t2_runtime & rt, const t2_model & model, const int32_t * tokens, 
     rt.t_decode_us += t2_time_us() - t_start;
     rt.n_decode++;
     return true;
+}
+
+// ===========================================================================
+// beam search: reorder the self-attention caches between slots
+// ===========================================================================
+
+bool t2_kv_reorder(t2_runtime & rt, const t2_model & model, const int32_t * src, int n_seq, int n_past) {
+    bool identity = true;
+    for (int s = 0; s < n_seq; ++s) {
+        identity = identity && src[s] == s;
+    }
+    if (identity || n_past <= 0) {
+        return true;
+    }
+    const int64_t t_start = t2_time_us();
+    ggml_init_params ip  = { rt.graph_meta.size(), rt.graph_meta.data(), true };
+    ggml_context *   ctx = ggml_init(ip);
+    ggml_cgraph *    gf  = ggml_new_graph_custom(ctx, T2_MAX_NODES, false);
+
+    ggml_tensor * idx = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_seq);
+    ggml_set_name(idx, "kv_reorder_idx");
+    ggml_set_input(idx);
+
+    for (int il = 0; il < model.hp.n_dec_layer; ++il) {
+        for (int kv = 0; kv < 2; ++kv) {
+            ggml_tensor * c = kv == 0 ? rt.self_k[il] : rt.self_v[il];
+            // one row per slot: the first n_past positions (K and the flash-attention V layout keep them
+            // contiguous), or the whole slot for the transposed V
+            const bool    prefix = kv == 0 || rt.fa_dec;
+            const int64_t row    = prefix ? c->ne[0] * n_past : c->ne[0] * c->ne[1];
+            ggml_tensor * rows   = ggml_view_2d(ctx, c, row, rt.n_seq_max, c->nb[2], 0);
+            ggml_tensor * picked = ggml_get_rows(ctx, rows, idx); // [row, n_seq]
+            ggml_build_forward_expand(gf, ggml_cpy(ctx, picked, ggml_view_2d(ctx, c, row, n_seq, c->nb[2], 0)));
+        }
+    }
+
+    ggml_backend_sched_reset(rt.sched);
+    if (!ggml_backend_sched_alloc_graph(rt.sched, gf)) {
+        T2_LOG_ERROR("%s: failed to allocate the graph\n", __func__);
+        ggml_free(ctx);
+        return false;
+    }
+    ggml_backend_tensor_set(idx, src, 0, sizeof(int32_t) * n_seq);
+    const bool ok = ggml_backend_sched_graph_compute(rt.sched, gf) == GGML_STATUS_SUCCESS;
+    ggml_free(ctx);
+    rt.t_decode_us += t2_time_us() - t_start;
+    return ok;
 }

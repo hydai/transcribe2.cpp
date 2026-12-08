@@ -70,6 +70,8 @@ struct t2_full_params t2_full_default_params(void) {
     p.transcript_mode    = T2_MODE_VERBATIM;
     p.timestamps         = T2_TIMESTAMPS_NONE;
     p.max_length         = 0;
+    p.beam_size          = 1;
+    p.length_penalty     = 1.0f;
     p.dither             = true;
     p.n_threads          = 0;
     p.progress_callback  = nullptr;
@@ -214,6 +216,227 @@ static int greedy_decode(t2_context * ctx, const std::vector<int32_t> & prompt, 
     return 0;
 }
 
+// ---------------------------------------------------------------------------
+// beam search (transformers' GenerationMixin._beam_search, batch size 1 per chunk:
+// length_penalty, early_stopping=False, 2*num_beams candidates per step; float32 arithmetic)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+struct beam_chunk {
+    std::vector<std::vector<int32_t>> running;   // generated tokens of the running beams
+    std::vector<float>                running_scores;
+    std::vector<std::vector<int32_t>> fin;       // the best finished hypotheses (generated tokens)
+    std::vector<float>                fin_scores;
+    std::vector<bool>                 fin_done;
+    bool                              improvable = true; // !early-stop heuristic satisfied
+    bool                              done       = false;
+};
+
+struct beam_cand {
+    float   score;
+    int32_t beam;
+    int32_t token;
+};
+
+void log_softmax_f32(const float * x, int n, float * out) {
+    float mx = -INFINITY;
+    for (int i = 0; i < n; ++i) {
+        mx = std::max(mx, x[i]);
+    }
+    double sum = 0.0;
+    for (int i = 0; i < n; ++i) {
+        sum += std::exp((double) (x[i] - mx));
+    }
+    const float lse = (float) std::log(sum);
+    for (int i = 0; i < n; ++i) {
+        out[i] = x[i] - mx - lse;
+    }
+}
+
+// one step for one chunk: logits [N][V] of the running beams -> parents / tokens of the next running beams
+void beam_step(beam_chunk & bc, const float * logits, int n_vocab, int cur_len, int prompt_len, int max_length,
+               int32_t eos, float length_penalty, int32_t * parents, int32_t * tokens) {
+    const int N = (int) bc.running.size();
+    const int K = 2 * N; // max(2, 1 + n_eos) * num_beams
+
+    // the top K continuations over all beams (scores = running score + log-prob)
+    std::vector<beam_cand> all;
+    all.reserve((size_t) N * K);
+    std::vector<float> lp(n_vocab);
+    std::vector<int32_t> idx(n_vocab);
+    for (int b = 0; b < N; ++b) {
+        log_softmax_f32(logits + (size_t) b * n_vocab, n_vocab, lp.data());
+        for (int v = 0; v < n_vocab; ++v) {
+            lp[v] += bc.running_scores[b];
+            idx[v] = v;
+        }
+        std::partial_sort(idx.begin(), idx.begin() + K, idx.end(), [&](int32_t a, int32_t c) {
+            return lp[a] > lp[c] || (lp[a] == lp[c] && a < c);
+        });
+        for (int k = 0; k < K; ++k) {
+            all.push_back({ lp[idx[k]], b, idx[k] });
+        }
+    }
+    std::stable_sort(all.begin(), all.end(), [&](const beam_cand & a, const beam_cand & c) {
+        if (a.score != c.score) {
+            return a.score > c.score;
+        }
+        return (int64_t) a.beam * n_vocab + a.token < (int64_t) c.beam * n_vocab + c.token;
+    });
+    all.resize(K);
+
+    std::vector<bool> hits(K);
+    bool all_hit = true;
+    for (int k = 0; k < K; ++k) {
+        hits[k] = all[k].token == eos || cur_len + 1 >= max_length;
+        all_hit = all_hit && hits[k];
+    }
+
+    // the best N unfinished continuations keep running
+    std::vector<float> run_scores(K);
+    std::vector<int>   order(K);
+    for (int k = 0; k < K; ++k) {
+        run_scores[k] = all[k].score + (hits[k] ? -1.0e9f : 0.0f);
+        order[k] = k;
+    }
+    std::stable_sort(order.begin(), order.end(), [&](int a, int c) { return run_scores[a] > run_scores[c]; });
+
+    // finished hypotheses: the top N candidates that hit EOS / max_length compete with the kept ones
+    const float denom = (float) std::pow((double) (cur_len + 1 - prompt_len), (double) length_penalty);
+    struct fin_item {
+        float                score;
+        bool                 done;
+        std::vector<int32_t> seq;
+    };
+    std::vector<fin_item> merged;
+    merged.reserve(N + K);
+    for (int j = 0; j < N; ++j) {
+        merged.push_back({ bc.fin_scores[j], bc.fin_done[j], bc.fin[j] });
+    }
+    for (int k = 0; k < K; ++k) {
+        const bool eligible = hits[k] && k < N;
+        float sc = all[k].score / denom;
+        if (!bc.improvable) {
+            sc += -1.0e9f;
+        }
+        if (!eligible) {
+            sc += -1.0e9f;
+        }
+        std::vector<int32_t> seq = bc.running[all[k].beam];
+        seq.push_back(all[k].token);
+        merged.push_back({ sc, eligible, std::move(seq) });
+    }
+    std::stable_sort(merged.begin(), merged.end(), [](const fin_item & a, const fin_item & c) { return a.score > c.score; });
+
+    std::vector<std::vector<int32_t>> new_running(N);
+    std::vector<float> new_scores(N);
+    for (int i = 0; i < N; ++i) {
+        const beam_cand & c = all[order[i]];
+        new_running[i] = bc.running[c.beam];
+        new_running[i].push_back(c.token);
+        new_scores[i] = run_scores[order[i]];
+        parents[i] = c.beam;
+        tokens[i]  = c.token;
+    }
+    bc.running.swap(new_running);
+    bc.running_scores.swap(new_scores);
+    for (int j = 0; j < N; ++j) {
+        bc.fin[j]        = std::move(merged[j].seq);
+        bc.fin_scores[j] = merged[j].score;
+        bc.fin_done[j]   = merged[j].done;
+    }
+
+    // early-stop heuristic (early_stopping=False): can the best running beam still beat a finished one?
+    const int   new_len = cur_len + 1;
+    const float best    = bc.running_scores[0] / (float) std::pow((double) (new_len - prompt_len), (double) length_penalty);
+    const float worst   = *std::min_element(bc.fin_scores.begin(), bc.fin_scores.end());
+    bool any = false;
+    for (int j = 0; j < N; ++j) {
+        any = any || best > (bc.fin_done[j] ? worst : -1.0e9f);
+    }
+    bc.improvable = bc.improvable && any;
+    bc.done       = !(bc.improvable && !all_hit);
+}
+
+} // namespace
+
+// Beam search over `n_chunks` chunks whose beams occupy the decoder slots [c*N, c*N + N).
+static int beam_decode(t2_context * ctx, const std::vector<int32_t> & prompt, int max_length, int n_chunks, int N,
+                       float length_penalty, const std::vector<bool> & skip, std::vector<std::vector<int32_t>> & out) {
+    auto & rt    = ctx->rt;
+    auto & model = ctx->model;
+    const int     n_vocab = model.hp.n_vocab;
+    const int     P       = (int) prompt.size();
+    const int32_t eos     = ctx->vocab.eos_id;
+
+    std::vector<beam_chunk> bc(n_chunks);
+    for (int c = 0; c < n_chunks; ++c) {
+        bc[c].running.assign(N, {});
+        bc[c].running_scores.assign(N, -1.0e9f);
+        bc[c].running_scores[0] = 0.0f; // only the first beam is expanded at the first step
+        bc[c].fin.assign(N, {});
+        bc[c].fin_scores.assign(N, -1.0e9f);
+        bc[c].fin_done.assign(N, false);
+        bc[c].done = skip[c];
+    }
+
+    // prefill: every beam starts with the prompt
+    std::vector<int32_t> input;
+    for (int s = 0; s < n_chunks * N; ++s) {
+        input.insert(input.end(), prompt.begin(), prompt.end());
+    }
+    std::vector<float> logits;
+    if (!t2_decode(rt, model, input.data(), P, 0, n_chunks * N, logits)) {
+        return -1;
+    }
+    int cur_len  = P;
+    int n_active = n_chunks; // chunks in the batch: up to the last unfinished one
+    std::vector<int32_t> parents(N), tokens(N);
+    while (true) {
+        const int n_slots = n_active * N;
+        std::vector<int32_t> src(n_slots), next(n_slots, eos);
+        for (int s = 0; s < n_slots; ++s) {
+            src[s] = s;
+        }
+        for (int c = 0; c < n_active; ++c) {
+            if (bc[c].done) {
+                continue;
+            }
+            beam_step(bc[c], logits.data() + (size_t) c * N * n_vocab, n_vocab, cur_len, P, max_length, eos,
+                      length_penalty, parents.data(), tokens.data());
+            for (int b = 0; b < N; ++b) {
+                src[c * N + b]  = c * N + parents[b];
+                next[c * N + b] = tokens[b];
+            }
+        }
+        while (n_active > 0 && bc[n_active - 1].done) {
+            --n_active;
+        }
+        if (n_active == 0) {
+            break;
+        }
+        // the caches hold positions [0, cur_len); the new tokens go to position cur_len
+        if (!t2_kv_reorder(rt, model, src.data(), n_active * N, cur_len) ||
+            !t2_decode(rt, model, next.data(), 1, cur_len, n_active * N, logits)) {
+            return -1;
+        }
+        ++cur_len;
+    }
+
+    out.assign(n_chunks, {});
+    for (int c = 0; c < n_chunks; ++c) {
+        if (skip[c]) {
+            continue;
+        }
+        out[c] = bc[c].fin[0];
+        if (!out[c].empty() && out[c].back() == eos) {
+            out[c].pop_back();
+        }
+    }
+    return 0;
+}
+
 static std::string join_texts(const std::vector<std::string> & texts, bool no_space) {
     std::string out;
     for (const auto & t : texts) {
@@ -292,7 +515,12 @@ static int run(t2_context * ctx, const t2_full_params & params, const float * sa
     double                   word_offset_s = 0.0; // transformers offsets each chunk by its mel frames * hop
     std::vector<std::string> errors;
     const int                n_chunks = (int) chunks.size();
-    const int                n_batch  = forced ? 1 : ctx->rt.n_seq_max;
+    const int                n_beams  = forced ? 1 : std::max(1, std::min(params.beam_size, ctx->rt.n_seq_max));
+    const int                n_batch  = forced ? 1 : std::max(1, ctx->rt.n_seq_max / n_beams);
+    if (params.beam_size > ctx->rt.n_seq_max) {
+        T2_LOG_WARN("%s: beam size %d limited to the decoder batch capacity %d (t2_context_params.n_batch)\n",
+                    __func__, params.beam_size, ctx->rt.n_seq_max);
+    }
     bool                     aborted  = false;
 
     for (int g0 = 0; g0 < n_chunks && !aborted; g0 += n_batch) {
@@ -308,10 +536,13 @@ static int run(t2_context * ctx, const t2_full_params & params, const float * sa
                                               samples + ch.start, ch.end - ch.start, params.dither, n_threads, feats);
             ctx->t_mel_us += t2_time_us() - t_mel;
             if (n_frames[b] == 0) {
-                ctx->rt.n_enc[forced ? 0 : b] = 0;
+                for (int s = 0; !forced && s < n_beams; ++s) {
+                    ctx->rt.n_enc[b * n_beams + s] = 0;
+                }
                 continue;
             }
-            if (!t2_encode(ctx->rt, model, feats.data(), n_frames[b], align_out, forced ? -1 : b, enc[b])) {
+            if (!t2_encode(ctx->rt, model, feats.data(), n_frames[b], align_out, forced ? -1 : b * n_beams, n_beams,
+                           enc[b])) {
                 return -3;
             }
             if (forced) {
@@ -332,7 +563,10 @@ static int run(t2_context * ctx, const t2_full_params & params, const float * sa
             for (int b = 0; b < n_group; ++b) {
                 skip[b] = n_frames[b] == 0;
             }
-            if (greedy_decode(ctx, prompt, max_length, n_group, skip, tokens) != 0) {
+            const int rc = n_beams > 1
+                ? beam_decode(ctx, prompt, max_length, n_group, n_beams, params.length_penalty, skip, tokens)
+                : greedy_decode(ctx, prompt, max_length, n_group, skip, tokens);
+            if (rc != 0) {
                 return -4;
             }
         }

@@ -203,13 +203,17 @@ enum t2_align_outputs {
     T2_ALIGN_OUT_BOUNDARY = 2, // implies CTC
 };
 
-// Run the encoder on [n_frames][n_mels] features: fills the cross-attention K/V of decoder slot `slot`
-// (unless slot < 0) and, optionally, the alignment head logits.
+// Run the encoder on [n_frames][n_mels] features: fills the cross-attention K/V of the decoder slots
+// [slot, slot + n_slots) (unless slot < 0) and, optionally, the alignment head logits.
 bool t2_encode(t2_runtime & rt, const t2_model & model, const float * mel, int n_frames, int align_outputs,
-               int slot, t2_encoder_out & out);
+               int slot, int n_slots, t2_encoder_out & out);
 
 // Run the decoder on `n_seq` sequences (slots 0 .. n_seq-1) of `n_tokens` tokens each ([n_seq][n_tokens]),
 // at positions [n_past, n_past + n_tokens); returns the logits of the last token of each sequence
 // ([n_seq][n_vocab]).
 bool t2_decode(t2_runtime & rt, const t2_model & model, const int32_t * tokens, int n_tokens, int n_past, int n_seq,
                std::vector<float> & logits);
+
+// Beam search: slot i of the self-attention caches takes the first n_past positions of slot src[i]
+// (i < n_seq).
+bool t2_kv_reorder(t2_runtime & rt, const t2_model & model, const int32_t * src, int n_seq, int n_past);

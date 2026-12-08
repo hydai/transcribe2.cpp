@@ -83,6 +83,9 @@ def main():
     ap.add_argument("--tol", type=float, default=0.02, help="word time tolerance in seconds")
     ap.add_argument("--languages", default=None, help="subset of languages")
     ap.add_argument("--auto", action="store_true", help="let the model detect the language")
+    ap.add_argument("--refs", default=None,
+                    help="alternative reference transcripts (scripts/reference_beam.py output); word times are "
+                         "then not compared")
     ap.add_argument("--min-match", type=float, default=1.0,
                     help="fraction of transcripts that must match exactly for exit code 0")
     ap.add_argument("-v", "--verbose", action="store_true")
@@ -97,6 +100,11 @@ def main():
             continue
         by_lang[s["language"]].append(s)
 
+    alt = None
+    if args.refs:
+        with open(args.refs, encoding="utf-8") as f:
+            alt = json.load(f)["samples"]
+        args.timestamps = "none"
     ts_kinds = [t for t in args.timestamps.split(",") if t and t != "none"]
     totals = defaultdict(lambda: [0, 0])
     wer = defaultdict(lambda: [0, 0])      # vs the ground truth (FLEURS) transcript
@@ -110,7 +118,9 @@ def main():
             for kind in kinds:
                 out = run_cli(args.cli, args.model, files, language, mode, kind, args.extra)
                 for s, f in zip(samples, files):
-                    ref = s["outputs"][mode]
+                    ref = dict(s["outputs"][mode])
+                    if alt is not None:
+                        ref["transcript"] = alt[s["sample_id"]][mode]["transcript"]
                     got = out[f]
                     if kind == kinds[0]:
                         e, n = error_units(lang, got["text"], s["reference"])

@@ -103,6 +103,7 @@ WAV（8/16/24/32-bit PCM、float、多聲道、任意取樣率）由內建讀取
 | `-wt` / `--ctc-timestamps` | 10 ms / 80 ms 字詞時間戳 |
 | `--align TEXT` / `--align-file F` | 強制對齊 |
 | `-otxt -ojson -osrt -ovtt`、`-of PREFIX` | 輸出檔案 |
+| `-bs N`、`--length-penalty F` | beam search（預設 1 = greedy，與官方預設相同） |
 | `-ng`、`-t N`、`-b N`、`-nfa` | 只用 CPU、CPU 執行緒數、平行解碼段數（預設 8）、關閉 flash attention |
 
 ### C API
@@ -161,6 +162,8 @@ Apple M5 Max（128 GB），98.6 秒英文音訊（3 段），`transcribe2-bench`
   2B f16（Metal）56/56 轉錄相同、時間戳 100% 在 20 ms 內；Nano f16（Metal）55/56（一處標點的近似平手）。
 - **長音訊**：98.6 秒英文、73.8 秒多語、8.4 分鐘 14 語言音訊的切點、各段文字與全部字詞時間戳都與 transformers 相同。
 - **強制對齊**：短音訊、跨段長音訊（含文字超出音訊的情況）與 transformers 完全相同。
+- **beam search**：與 `transformers` 的 `generate(num_beams=4)` 逐字相同（Nano f32 CPU 56/56、2B f16 Metal 28/28、
+  長音訊多段平行）。注意在這些樣本上 beam search 的 WER 反而略高於 greedy（2B 11.43% vs 11.25%），官方也預設 greedy。
 - **量化**（samples.json、verbatim，對 FLEURS 參考答案的 WER）：2B 11.25%（f16 / q8_0）、11.16%（q5_k）、10.89%（q4_k）；
   Nano 11.88%（f16 / q8_0 / q5_k）、12.15%（q4_k）。
 

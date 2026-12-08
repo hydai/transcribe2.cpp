@@ -11,7 +11,7 @@
 
 int main(int argc, char ** argv) {
     std::string model, file, language = "en";
-    int  runs = 3, n_threads = 0, n_batch = 0;
+    int  runs = 3, n_threads = 0, n_batch = 0, beam = 1;
     bool gpu = true, fa = true, ts = false;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -22,11 +22,12 @@ int main(int argc, char ** argv) {
         else if (a == "-n") runs = atoi(next());
         else if (a == "-t") n_threads = atoi(next());
         else if (a == "-b") n_batch = atoi(next());
+        else if (a == "-bs") beam = atoi(next());
         else if (a == "-ng") gpu = false;
         else if (a == "-nfa") fa = false;
         else if (a == "-wt") ts = true;
         else {
-            fprintf(stderr, "usage: %s -m MODEL -f AUDIO [-l LANG] [-n RUNS] [-t THREADS] [-b BATCH] [-ng] [-nfa] [-wt]\n", argv[0]);
+            fprintf(stderr, "usage: %s -m MODEL -f AUDIO [-l LANG] [-n RUNS] [-t THREADS] [-b BATCH] [-bs BEAMS] [-ng] [-nfa] [-wt]\n", argv[0]);
             return 1;
         }
     }
@@ -52,6 +53,7 @@ int main(int argc, char ** argv) {
     t2_full_params fp = t2_full_default_params();
     fp.language = language.c_str();
     fp.timestamps = ts ? T2_TIMESTAMPS_BOUNDARY : T2_TIMESTAMPS_NONE;
+    fp.beam_size = beam;
 
     t2_full(ctx, fp, pcm, n); // warm-up (pipeline compilation, caches)
     t2_reset_timings(ctx);

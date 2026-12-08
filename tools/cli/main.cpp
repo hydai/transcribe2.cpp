@@ -22,6 +22,8 @@ struct cli_params {
     int                      n_batch    = 0;
     bool                     dither     = true;
     int                      max_length = 0;
+    int                      beam_size  = 1;
+    float                    length_penalty = 1.0f;
     std::string              align_text;
     bool                     align      = false;
     bool                     out_txt    = false;
@@ -54,6 +56,8 @@ static void usage(const char * argv0) {
             "  -b,  --batch N           audio chunks (35 s) decoded in parallel (default: 8)\n"
             "       --no-dither         disable the feature-extractor dither\n"
             "       --max-length N      max decoder length incl. the prompt (default: 512)\n"
+            "  -bs, --beam-size N       beam search with N beams (default: 1 = greedy, as the official default)\n"
+            "       --length-penalty F  beam search length penalty (default: 1.0)\n"
             "  -otxt                    write FILE.txt\n"
             "  -ojson                   write FILE.json (text, segments, words)\n"
             "  -osrt                    write FILE.srt (needs word timestamps)\n"
@@ -127,6 +131,10 @@ static bool parse_args(int argc, char ** argv, cli_params & p) {
             p.dither = false;
         } else if (a == "--max-length") {
             p.max_length = atoi(next("--max-length"));
+        } else if (a == "-bs" || a == "--beam-size") {
+            p.beam_size = atoi(next("--beam-size"));
+        } else if (a == "--length-penalty") {
+            p.length_penalty = (float) atof(next("--length-penalty"));
         } else if (a == "-otxt") {
             p.out_txt = true;
         } else if (a == "-ojson") {
@@ -292,6 +300,8 @@ int main(int argc, char ** argv) {
     fp.timestamps      = (t2_timestamps) p.timestamps;
     fp.dither          = p.dither;
     fp.max_length      = p.max_length;
+    fp.beam_size       = p.beam_size;
+    fp.length_penalty  = p.length_penalty;
     fp.n_threads       = p.n_threads;
 
     int rc = 0;
