@@ -226,8 +226,26 @@ ggml/                   子模組
 
 ## 授權
 
-本專案以 [Apache License 2.0](LICENSE) 授權。
+本專案以 [Apache License 2.0](LICENSE) 授權，版權聲明見 [NOTICE](NOTICE)。
 
-第三方元件：[ggml](https://github.com/ggml-org/ggml)（MIT）、[utf8proc](https://github.com/JuliaStrings/utf8proc)（MIT，Unicode 資料表依 Unicode License）、
-[miniaudio](https://github.com/mackron/miniaudio)（Public Domain / MIT-0）。
-Cohere Transcribe 2 的模型權重由 Cohere 以 Apache 2.0 釋出。
+* **移植自其他專案的程式碼**：部分功能是由其他開源專案翻譯 / 改寫而來，各檔案開頭都標註了來源、
+  原作者版權與授權，完整清單與授權全文見 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)：
+  Hugging Face transformers / tokenizers / spm_precompiled（Apache-2.0）、torchaudio（BSD-2-Clause）、
+  PyTorch（BSD-3-Clause）、darts-clone（BSD-2-Clause）、librosa（ISC）、whisper_streaming（MIT）。
+* **子模組**（編進執行檔）：[ggml](https://github.com/ggml-org/ggml)（MIT）、
+  [utf8proc](https://github.com/JuliaStrings/utf8proc)（MIT + Unicode 資料授權）、
+  [miniaudio](https://github.com/mackron/miniaudio)（Unlicense / MIT-0）。散布執行檔時必須附上這些授權，
+  `cmake --install build --prefix <dir>` 會一併安裝到 `<dir>/share/doc/transcribe2/`。
+* **模型權重**不包含在本 repo：Cohere Transcribe 2 由 Cohere 以 Apache 2.0 釋出，需另行下載。
+  轉出的 GGUF 是權重的修改版本（張量重新命名 / 合併、BatchNorm 折疊、量化）；若要散布，請附上
+  Apache License 2.0 並註明經過轉換。
+* **測試音訊**（FLEURS，CC BY 4.0）由 `make test` 從模型 repo 下載，不在本 repo 中散布。
+
+本專案為社群實作，與 Cohere 無關，也未經 Cohere 背書或贊助。「Cohere」與「Transcribe」為其所有者的商標，
+此處僅用於說明本軟體所執行的模型。
+
+### 致謝
+
+模型參考實作來自 Cohere 與 Hugging Face 的 transformers；CLI 與 C API 的設計參考了
+[whisper.cpp](https://github.com/ggml-org/whisper.cpp)；串流策略參考了
+[whisper_streaming](https://github.com/ufal/whisper_streaming) 的 LocalAgreement。

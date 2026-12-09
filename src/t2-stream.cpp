@@ -1,5 +1,12 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND MIT
 // Copyright 2026 The transcribe2.cpp Authors
+//
+// The LocalAgreement policy and the de-duplication of re-transcribed words follow whisper_streaming
+// (https://github.com/ufal/whisper_streaming, whisper_online.py: HypothesisBuffer, OnlineASRProcessor),
+// re-implemented and modified for this project.
+//   Copyright (c) 2023 ÚFAL.
+//   Licensed under the MIT License; see THIRD_PARTY_NOTICES.md for the full text.
+//
 //
 // Streaming transcription on top of the offline model (see docs/streaming.md):
 // LocalAgreement-n over re-transcriptions of a sliding buffer, committed words forced as decoder

@@ -1,5 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 The transcribe2.cpp Authors
+//
+// Portions of this file are derived from Hugging Face transformers and modified for this project:
+//
+// * The beam search is ported from GenerationMixin._beam_search (src/transformers/generation/utils.py).
+//     Copyright 2020 The Google AI Language Team Authors, Facebook AI Research authors and
+//     The HuggingFace Inc. team. Copyright (c) 2020, NVIDIA CORPORATION. All rights reserved.
+//     Licensed under the Apache License, Version 2.0.
+//
+// * The decoder prompt and the joining of chunk transcripts follow CohereAsrV2Processor
+//   (src/transformers/models/cohere_asr_v2/processing_cohere_asr_v2.py).
+//     Copyright 2026 Cohere and the HuggingFace Inc. team. All rights reserved.
+//     Licensed under the Apache License, Version 2.0.
+
 #include "transcribe2.h"
 
 #include "t2-context.h"

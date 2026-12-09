@@ -1,5 +1,18 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND BSD-2-Clause
 // Copyright 2026 The transcribe2.cpp Authors
+//
+// Portions of this file are derived from the following works and modified for this project:
+//
+// * t2_ctc_forced_align and t2_merge_tokens are ported from torchaudio
+//   (src/libtorchaudio/forced_align/cpu/compute.cpp, src/torchaudio/functional/_alignment.py).
+//     Copyright (c) 2017 Facebook Inc. (Soumith Chintala). All rights reserved.
+//     Licensed under the BSD 2-Clause License; see THIRD_PARTY_NOTICES.md for the full text.
+//
+// * The word timing (targets, word boundary placement, alignment across chunks) is ported from
+//   transformers' CohereAsrV2Processor (src/transformers/models/cohere_asr_v2/processing_cohere_asr_v2.py).
+//     Copyright 2026 Cohere and the HuggingFace Inc. team. All rights reserved.
+//     Licensed under the Apache License, Version 2.0.
+
 #include "t2-align.h"
 
 #include "t2-common.h"

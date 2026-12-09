@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 The transcribe2.cpp Authors
 cmake_minimum_required(VERSION 3.18)
 project(transcribe2 VERSION 0.1.0 LANGUAGES C CXX)
 
@@ -75,4 +77,22 @@ endif()
 if (T2_BUILD_TESTS)
     enable_testing()
     add_subdirectory(tests)
+endif()
+
+# ---------------------------------------------------------------------------
+# install: library, headers, tools, and the license / notice files that binary
+# distributions must carry (see THIRD_PARTY_NOTICES.md)
+# ---------------------------------------------------------------------------
+include(GNUInstallDirs)
+install(TARGETS transcribe2
+        LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+        ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(FILES include/transcribe2.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+set(T2_DOC_DIR ${CMAKE_INSTALL_DATADIR}/doc/transcribe2)
+install(FILES LICENSE NOTICE THIRD_PARTY_NOTICES.md DESTINATION ${T2_DOC_DIR})
+install(FILES ggml/LICENSE DESTINATION ${T2_DOC_DIR} RENAME LICENSE.ggml)
+install(FILES third_party/utf8proc/LICENSE.md DESTINATION ${T2_DOC_DIR} RENAME LICENSE.utf8proc.md)
+if (EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/third_party/miniaudio/LICENSE)
+    install(FILES third_party/miniaudio/LICENSE DESTINATION ${T2_DOC_DIR} RENAME LICENSE.miniaudio)
 endif()

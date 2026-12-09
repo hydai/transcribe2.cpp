@@ -1,5 +1,19 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND BSD-2-Clause
 // Copyright 2026 The transcribe2.cpp Authors
+//
+// Portions of this file are derived from the following works and modified for this project:
+//
+// * The BPE model (byte fallback, fused unknowns, merge order), the Precompiled normalizer and the
+//   ByteFallback / Strip decoders follow Hugging Face tokenizers (https://github.com/huggingface/tokenizers)
+//   and the charsmap lookup follows spm_precompiled (https://github.com/huggingface/spm_precompiled).
+//     Copyright The HuggingFace Inc. team.
+//     Licensed under the Apache License, Version 2.0.
+//
+// * The double-array unit layout (has_leaf / value / label / offset) is that of darts-clone
+//   (include/darts.h).
+//     Copyright (c) 2008-2014, Susumu Yata. All rights reserved.
+//     Licensed under the BSD 2-Clause License; see THIRD_PARTY_NOTICES.md for the full text.
+
 #include "t2-tokenizer.h"
 
 #include "t2-unicode.h"

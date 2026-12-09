@@ -1,6 +1,14 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: Apache-2.0 AND ISC
 # Copyright 2026 The transcribe2.cpp Authors
+#
+# hertz_to_mel_slaney, mel_to_hertz_slaney and mel_filter_bank_slaney are copied from transformers'
+# audio_utils.py (hertz_to_mel, mel_to_hertz, mel_filter_bank), itself adapted from librosa, and
+# reduced to the slaney scale / normalization.
+#   Copyright 2023 The HuggingFace Inc. team and the librosa & torchaudio authors.
+#   Licensed under the Apache License, Version 2.0.
+#   librosa: Copyright (c) 2013--2026, librosa development team. Licensed under the ISC License;
+#   see THIRD_PARTY_NOTICES.md for the full text.
 """
 Convert a Cohere Transcribe 2 checkpoint (Hugging Face layout:
 `CohereLabs/cohere-transcribe-2.0` or `CohereLabs/cohere-transcribe-2.0-nano`)

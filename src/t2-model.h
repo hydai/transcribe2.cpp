@@ -1,5 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 The transcribe2.cpp Authors
+//
+// The model definition follows Hugging Face transformers' cohere_asr_v2 implementation
+// (src/transformers/models/cohere_asr_v2/modeling_cohere_asr_v2.py), modified for this project.
+//   Copyright 2026 Cohere and the HuggingFace Inc. team. All rights reserved.
+//   Licensed under the Apache License, Version 2.0.
+//
 // model definition, GGUF loading and ggml compute graphs
 #pragma once
 

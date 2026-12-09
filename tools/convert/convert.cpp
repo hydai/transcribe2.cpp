@@ -1,5 +1,13 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND ISC
 // Copyright 2026 The transcribe2.cpp Authors
+//
+// The mel filterbank (slaney scale and normalization) is derived from transformers' audio_utils.py
+// (mel_filter_bank, hertz_to_mel, mel_to_hertz), itself adapted from librosa; modified for this project.
+//   Copyright 2023 The HuggingFace Inc. team and the librosa & torchaudio authors.
+//   Licensed under the Apache License, Version 2.0.
+//   librosa: Copyright (c) 2013--2026, librosa development team. Licensed under the ISC License;
+//   see THIRD_PARTY_NOTICES.md for the full text.
+//
 // transcribe2-convert: Hugging Face checkpoint (safetensors + configs + tokenizers) -> GGUF, without Python.
 //
 //   transcribe2-convert models/cohere-transcribe-2.0-nano models/cohere-transcribe-2.0-nano-f16.gguf [f16]

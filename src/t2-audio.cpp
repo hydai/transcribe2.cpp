@@ -1,5 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 The transcribe2.cpp Authors
+//
+// t2_split_audio is derived from transformers' CohereAsrFeatureExtractor._split_audio_chunks_energy
+// and _find_split_point_energy (src/transformers/models/cohere_asr/feature_extraction_cohere_asr.py),
+// modified for this project.
+//   Copyright 2025 The HuggingFace Inc. team. All rights reserved.
+//   Licensed under the Apache License, Version 2.0.
+
 #define _USE_MATH_DEFINES
 #include "t2-audio.h"
 

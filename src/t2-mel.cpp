@@ -1,5 +1,19 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
 // Copyright 2026 The transcribe2.cpp Authors
+//
+// Portions of this file are derived from the following works and modified for this project:
+//
+// * The feature extraction follows transformers' CohereAsrFeatureExtractor
+//   (src/transformers/models/cohere_asr/feature_extraction_cohere_asr.py).
+//     Copyright 2025 The HuggingFace Inc. team. All rights reserved.
+//     Licensed under the Apache License, Version 2.0.
+//
+// * t2_torch_randn reproduces PyTorch's CPU torch.randn
+//   (aten/src/ATen/native/cpu/DistributionTemplates.h: normal_fill, normal_fill_16;
+//   aten/src/ATen/core/TransformationHelper.h: uniform_real).
+//     Copyright (c) 2016- Facebook, Inc (Adam Paszke) and the other PyTorch contributors.
+//     Licensed under the BSD 3-Clause License; see THIRD_PARTY_NOTICES.md for the full text.
+
 #define _USE_MATH_DEFINES
 #include "t2-mel.h"
 

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 The transcribe2.cpp Authors
-"""Reference forced alignment with transformers (one text per audio, any length)."""
+"""Reference forced alignment with transformers (one text per audio, any length), following the
+usage example of the model card (CohereLabs/cohere-transcribe-2.0, Apache-2.0)."""
 import argparse
 import json
 import sys

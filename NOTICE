@@ -1,0 +1,52 @@
+transcribe2.cpp
+Copyright 2026 The transcribe2.cpp Authors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This product includes software derived from the following projects. The
+derived portions were translated to C++ (or adapted in Python) and modified
+for this project; the files concerned and the full license texts are listed
+in THIRD_PARTY_NOTICES.md.
+
+  * Hugging Face transformers (Apache License 2.0)
+    Copyright 2018- The Hugging Face team. All rights reserved.
+    Copyright 2026 Cohere and the HuggingFace Inc. team. All rights reserved.
+    Copyright 2025 The HuggingFace Inc. team. All rights reserved.
+    Copyright 2023 The HuggingFace Inc. team and the librosa & torchaudio authors.
+    Copyright 2020 The Google AI Language Team Authors, Facebook AI Research
+    authors and The HuggingFace Inc. team.
+    Copyright (c) 2020, NVIDIA CORPORATION. All rights reserved.
+
+  * Hugging Face tokenizers and spm_precompiled (Apache License 2.0)
+    Copyright The HuggingFace Inc. team.
+
+  * torchaudio (BSD 2-Clause License)
+    Copyright (c) 2017 Facebook Inc. (Soumith Chintala)
+
+  * PyTorch (BSD 3-Clause License)
+    Copyright (c) 2016-     Facebook, Inc            (Adam Paszke)
+    and the other contributors listed in THIRD_PARTY_NOTICES.md
+
+  * darts-clone (BSD 2-Clause License)
+    Copyright (c) 2008-2014, Susumu Yata
+
+  * librosa (ISC License)
+    Copyright (c) 2013--2026, librosa development team.
+
+  * whisper_streaming (MIT License)
+    Copyright (c) 2023 ÚFAL
+
+Binary distributions also contain the following libraries, built from the git
+submodules of this repository:
+
+  * ggml (MIT License), Copyright (c) 2023-2026 The ggml authors
+  * utf8proc (MIT License and the Unicode data license),
+    Copyright (c) 2014-2021 Steven G. Johnson, Jiahao Chen, Tony Kelman,
+    Jonas Fonseca, and other contributors;
+    Copyright (c) 2009, 2013 Public Software Group e. V., Berlin, Germany;
+    Copyright (c) 1991-2007 Unicode, Inc.
+  * miniaudio (Unlicense / MIT No Attribution), Copyright 2025 David Reid
+
+This project is not affiliated with, endorsed by, or sponsored by Cohere.
+"Cohere" and "Transcribe" are trademarks of their respective owners and are
+used here only to identify the model this software runs.

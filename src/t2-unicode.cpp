@@ -1,5 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 The transcribe2.cpp Authors
+//
+// t2_is_cj_char and t2_is_cj_script are derived from transformers' CohereAsrV2Processor
+// (src/transformers/models/cohere_asr_v2/processing_cohere_asr_v2.py), modified for this project.
+//   Copyright 2026 Cohere and the HuggingFace Inc. team. All rights reserved.
+//   Licensed under the Apache License, Version 2.0.
+
 #include "t2-unicode.h"
 
 #define UTF8PROC_STATIC

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 The transcribe2.cpp Authors
 add_executable(transcribe2-cli cli/main.cpp)
 target_link_libraries(transcribe2-cli PRIVATE transcribe2)
 
@@ -31,3 +33,6 @@ if (T2_MINIAUDIO AND EXISTS ${CMAKE_SOURCE_DIR}/third_party/miniaudio/miniaudio.
     target_link_libraries(transcribe2-stream PRIVATE t2-miniaudio)
     target_compile_definitions(transcribe2-stream PRIVATE T2_WITH_MINIAUDIO)
 endif()
+
+install(TARGETS transcribe2-cli transcribe2-stream transcribe2-convert transcribe2-quantize
+        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
