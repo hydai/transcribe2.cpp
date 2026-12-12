@@ -290,22 +290,34 @@ int t2_compute_features(const t2_mel_config & cfg, const float * mel_filters, co
         }
     }
 
-    // per-feature normalization over time: (x - mean) / (std_unbiased + eps)
+    // Walk contiguous mel bands together so the compiler can vectorize across
+    // bands without reordering the frame reductions for any one band.
+    std::vector<double> sum(n_mels, 0.0);
+    std::vector<float> mean(n_mels), den(n_mels);
+    for (int64_t f = 0; f < n_frames; ++f) {
+        const float * row = out.data() + f * n_mels;
+        for (int b = 0; b < n_mels; ++b) {
+            sum[b] += row[b];
+        }
+    }
     for (int b = 0; b < n_mels; ++b) {
-        double sum = 0.0;
-        for (int64_t f = 0; f < n_frames; ++f) {
-            sum += out[f * n_mels + b];
+        mean[b] = (float) (sum[b] / n_frames);
+        sum[b] = 0.0;
+    }
+    for (int64_t f = 0; f < n_frames; ++f) {
+        const float * row = out.data() + f * n_mels;
+        for (int b = 0; b < n_mels; ++b) {
+            const double d = row[b] - mean[b]; // float subtraction before widening
+            sum[b] += d * d;
         }
-        const float mean = (float) (sum / (double) n_frames);
-        double var = 0.0;
-        for (int64_t f = 0; f < n_frames; ++f) {
-            const double d = (double) (out[f * n_mels + b] - mean);
-            var += d * d;
-        }
-        const float std_ = std::sqrt((float) (var / (double) (n_frames - 1)));
-        const float den  = std_ + cfg.norm_eps;
-        for (int64_t f = 0; f < n_frames; ++f) {
-            out[f * n_mels + b] = (out[f * n_mels + b] - mean) / den;
+    }
+    for (int b = 0; b < n_mels; ++b) {
+        den[b] = std::sqrt((float) (sum[b] / (n_frames - 1))) + cfg.norm_eps;
+    }
+    for (int64_t f = 0; f < n_frames; ++f) {
+        float * row = out.data() + f * n_mels;
+        for (int b = 0; b < n_mels; ++b) {
+            row[b] = (row[b] - mean[b]) / den[b];
         }
     }
     return (int) n_frames;
