@@ -97,6 +97,8 @@ struct t2_full_params {
 T2_API struct t2_context_params t2_context_default_params(void);
 T2_API struct t2_full_params    t2_full_default_params(void);
 
+// Metal on Apple silicon may map the GGUF directly. Keep the file contents
+// unchanged until t2_free. To update a model, replace the file atomically.
 T2_API struct t2_context * t2_init_from_file(const char * path_model, struct t2_context_params params);
 T2_API void                t2_free(struct t2_context * ctx);
 

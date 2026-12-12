@@ -150,6 +150,7 @@ struct t2_model {
     // storage
     ggml_context *        ctx_w = nullptr;
     ggml_backend_buffer_t buf_w = nullptr;
+    std::shared_ptr<void> mapped_weights; // keep the GGUF mapping alive until buf_w is released
     std::map<std::string, ggml_tensor *> tensors;
 };
 

@@ -16,12 +16,15 @@
 #include "ggml-cpu.h"
 #ifdef GGML_USE_METAL
 #include "ggml-metal.h"
+#include <sys/mman.h>
+#include <sys/stat.h>
 #endif
 #include "gguf.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 
@@ -202,12 +205,60 @@ static void load_bpe(const gguf_reader & r, const std::string & prefix_tokens, c
     bpe.build();
 }
 
+#if defined(GGML_USE_METAL) && defined(__aarch64__)
+// Metal can read immutable GGUF tensors directly. Check every span before
+// binding any tensors, so an incompatible layout can still use the reader.
+static void map_metal_weights(FILE * file, gguf_context * gguf, t2_model & model, ggml_backend_buffer_type_t buft) {
+    auto * dev = ggml_backend_buft_get_device(buft);
+    if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU ||
+        ggml_backend_dev_backend_reg(dev) != ggml_backend_metal_reg() ||
+        std::getenv("GGML_METAL_SHARED_BUFFERS_DISABLE")) {
+        return;
+    }
+    ggml_backend_dev_props props{};
+    ggml_backend_dev_get_props(dev, &props);
+    struct stat st{};
+    if (!props.caps.mmap_support || !props.caps.buffer_from_host_ptr ||
+        fstat(fileno(file), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
+        return;
+    }
+    const size_t size = (size_t) st.st_size;
+    const size_t data = gguf_get_data_offset(gguf);
+    const size_t alignment = ggml_backend_buft_get_alignment(buft);
+    if (data >= size || size > ggml_backend_buft_get_max_size(buft)) {
+        return;
+    }
+    size_t largest = 0;
+    for (int64_t i = 0; i < gguf_get_n_tensors(gguf); ++i) {
+        const size_t off = gguf_get_tensor_offset(gguf, i);
+        const size_t len = gguf_get_tensor_size(gguf, i);
+        if (off > size - data || len > size - data - off || (data + off) % alignment != 0) {
+            return;
+        }
+        largest = std::max(largest, len);
+    }
+    void * base = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fileno(file), 0);
+    if (base == MAP_FAILED) {
+        return;
+    }
+    model.buf_w = ggml_backend_dev_buffer_from_host_ptr(dev, base, size, largest);
+    if (!model.buf_w) {
+        munmap(base, size);
+        return;
+    }
+    model.mapped_weights.reset(base, [size](void * ptr) { munmap(ptr, size); });
+}
+#endif
+
 bool t2_model_load(const std::string & path, t2_model & model, t2_vocab & vocab, ggml_backend_buffer_type_t buft) {
     const int64_t t_start = t2_time_us();
 
     ggml_context *   ctx_meta = nullptr;
     gguf_init_params gp       = { /*.no_alloc =*/true, /*.ctx =*/&ctx_meta };
-    gguf_context *   gctx     = gguf_init_from_file(path.c_str(), gp);
+    // Parse and load through the same open file, even if its path is replaced.
+    std::unique_ptr<FILE, decltype(&fclose)> file(ggml_fopen(path.c_str(), "rb"), fclose);
+    FILE * f = file.get();
+    gguf_context * gctx = f ? gguf_init_from_file_ptr(f, gp) : nullptr;
     if (!gctx) {
         T2_LOG_ERROR("%s: failed to open %s as a GGUF file\n", __func__, path.c_str());
         return false;
@@ -418,7 +469,12 @@ bool t2_model_load(const std::string & path, t2_model & model, t2_vocab & vocab,
     }
 
     // ---- allocate and read the weights ----
-    model.buf_w = ggml_backend_alloc_ctx_tensors_from_buft(ctx_meta, buft);
+#if defined(GGML_USE_METAL) && defined(__aarch64__)
+    map_metal_weights(f, gctx, model, buft);
+#endif
+    if (!model.buf_w) {
+        model.buf_w = ggml_backend_alloc_ctx_tensors_from_buft(ctx_meta, buft);
+    }
     if (!model.buf_w) {
         T2_LOG_ERROR("%s: failed to allocate the weights buffer\n", __func__);
         gguf_free(gctx);
@@ -427,12 +483,6 @@ bool t2_model_load(const std::string & path, t2_model & model, t2_vocab & vocab,
     ggml_backend_buffer_set_usage(model.buf_w, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
     const bool host = ggml_backend_buffer_is_host(model.buf_w);
 
-    FILE * f = fopen(path.c_str(), "rb");
-    if (!f) {
-        T2_LOG_ERROR("%s: cannot open %s\n", __func__, path.c_str());
-        gguf_free(gctx);
-        return false;
-    }
     const size_t data_offset = gguf_get_data_offset(gctx);
     std::vector<uint8_t> staging;
     size_t total = 0;
@@ -441,10 +491,20 @@ bool t2_model_load(const std::string & path, t2_model & model, t2_vocab & vocab,
         ggml_tensor * t    = ggml_get_tensor(ctx_meta, name);
         const size_t  nb   = ggml_nbytes(t);
         const size_t  off  = data_offset + gguf_get_tensor_offset(gctx, i);
+        total += nb;
+        if (model.mapped_weights) {
+            auto * addr = static_cast<uint8_t *>(model.mapped_weights.get()) + off;
+            if (ggml_backend_tensor_alloc(model.buf_w, t, addr) != GGML_STATUS_SUCCESS) {
+                T2_LOG_ERROR("%s: failed to bind tensor %s\n", __func__, name);
+                gguf_free(gctx);
+                return false;
+            }
+            continue;
+        }
 #if defined(_WIN32)
-        _fseeki64(f, (long long) off, SEEK_SET);
+        const int seek = _fseeki64(f, (long long) off, SEEK_SET);
 #else
-        fseeko(f, (off_t) off, SEEK_SET);
+        const int seek = fseeko(f, (off_t) off, SEEK_SET);
 #endif
         void * dst = nullptr;
         if (host) {
@@ -453,18 +513,15 @@ bool t2_model_load(const std::string & path, t2_model & model, t2_vocab & vocab,
             staging.resize(nb);
             dst = staging.data();
         }
-        if (fread(dst, 1, nb, f) != nb) {
+        if (seek != 0 || fread(dst, 1, nb, f) != nb) {
             T2_LOG_ERROR("%s: failed to read tensor %s\n", __func__, name);
-            fclose(f);
             gguf_free(gctx);
             return false;
         }
         if (!host) {
             ggml_backend_tensor_set(t, dst, 0, nb);
         }
-        total += nb;
     }
-    fclose(f);
 
     // feature-extractor constants are used on the CPU
     if (t_mel->type != GGML_TYPE_F32 || t_win->type != GGML_TYPE_F32 || t_mel->ne[0] != hp.mel.n_fft / 2 + 1 ||
@@ -482,7 +539,7 @@ bool t2_model_load(const std::string & path, t2_model & model, t2_vocab & vocab,
 
     T2_LOG_INFO("%s: %s: encoder %d x %d, decoder %d x %d, vocab %d, %.2f MB of weights (%s), loaded in %.2f s\n",
                 __func__, model.name.c_str(), hp.n_enc_layer, hp.n_enc_state, hp.n_dec_layer, hp.n_dec_state,
-                hp.n_vocab, total / 1e6, ggml_backend_buft_name(buft), (t2_time_us() - t_start) / 1e6);
+                hp.n_vocab, total / 1e6, ggml_backend_buffer_name(model.buf_w), (t2_time_us() - t_start) / 1e6);
     return true;
 }
 
@@ -491,6 +548,7 @@ void t2_model_free(t2_model & model) {
         ggml_backend_buffer_free(model.buf_w);
         model.buf_w = nullptr;
     }
+    model.mapped_weights.reset();
     if (model.ctx_w) {
         ggml_free(model.ctx_w);
         model.ctx_w = nullptr;
