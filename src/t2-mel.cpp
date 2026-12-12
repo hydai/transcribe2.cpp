@@ -25,6 +25,7 @@
 
 #ifdef T2_USE_ACCELERATE
 #include <Accelerate/Accelerate.h>
+#include <dispatch/dispatch.h>
 #endif
 
 // NOTE: this file must not be compiled with -ffast-math: the dither has to reproduce
@@ -50,7 +51,33 @@ static void torch_normal_fill_16(float * data) {
     }
 }
 
-void t2_torch_randn(uint64_t seed, int64_t n, float * out) {
+static void transform_normals(float * out, int64_t n, int n_threads) {
+    // The generator is serial, but each 16-value Box-Muller block is independent.
+    // Keep at least 16K samples per task to amortize dispatch on short clips.
+#ifdef T2_USE_ACCELERATE
+    const int64_t jobs = std::min<int64_t>(n_threads, n / 16384);
+    if (jobs > 1) {
+        struct batch {
+            float * data;
+            int64_t blocks, jobs;
+        } work{ out, n / 16, jobs };
+        dispatch_apply_f(jobs, DISPATCH_APPLY_AUTO, &work, [](void * ctx, size_t i) {
+            const auto & w = *static_cast<const batch *>(ctx);
+            const int64_t first = w.blocks * (int64_t) i / w.jobs;
+            const int64_t end = w.blocks * (int64_t) (i + 1) / w.jobs;
+            for (int64_t j = first; j < end; ++j) {
+                torch_normal_fill_16(w.data + j * 16);
+            }
+        });
+        return;
+    }
+#endif
+    for (int64_t i = 0; i + 15 < n; i += 16) {
+        torch_normal_fill_16(out + i);
+    }
+}
+
+void t2_torch_randn(uint64_t seed, int64_t n, float * out, int n_threads) {
     std::mt19937 gen((uint32_t) (seed & 0xffffffffu)); // at::mt19937 seeds like std::mt19937
     if (n < 16) {
         // PyTorch uses a different (serial) path for tiny tensors; never needed for real audio
@@ -63,9 +90,7 @@ void t2_torch_randn(uint64_t seed, int64_t n, float * out) {
     for (int64_t i = 0; i < n; ++i) {
         out[i] = torch_uniform_float(gen);
     }
-    for (int64_t i = 0; i + 15 < n; i += 16) {
-        torch_normal_fill_16(out + i);
-    }
+    transform_normals(out, n, n_threads);
     if (n % 16 != 0) {
         // the last 16 values are recomputed from fresh uniforms
         float * p = out + n - 16;
@@ -192,7 +217,7 @@ int t2_compute_features(const t2_mel_config & cfg, const float * mel_filters, co
     std::vector<float> x(pcm, pcm + n_samples);
     if (dither && cfg.dither > 0.0f) {
         std::vector<float> noise((size_t) n_samples);
-        t2_torch_randn((uint64_t) n_samples, n_samples, noise.data());
+        t2_torch_randn((uint64_t) n_samples, n_samples, noise.data(), n_threads);
         for (int64_t i = 0; i < n_samples; ++i) {
             x[i] += cfg.dither * noise[i];
         }

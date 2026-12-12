@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -47,6 +48,14 @@ static void test_greedy_token() {
 }
 
 static void test_torch_randn() {
+    // Exercise the dispatch threshold, uneven block counts and the overlapping
+    // final block that PyTorch regenerates when n is not a multiple of 16.
+    for (int n : { 32767, 32768, 160000, 160007 }) {
+        std::vector<float> serial(n), parallel(n);
+        t2_torch_randn(n, n, serial.data(), 1);
+        t2_torch_randn(n, n, parallel.data(), 6);
+        CHECK(std::memcmp(serial.data(), parallel.data(), n * sizeof(float)) == 0);
+    }
     // torch.Generator().manual_seed(n); torch.randn(n, generator=g)
     {
         std::vector<float> v(16);

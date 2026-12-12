@@ -20,7 +20,7 @@ struct t2_mel_config {
 
 // Bit-exact re-implementation of PyTorch's CPU torch.randn(n) after manual_seed(seed)
 // (mt19937 + Box-Muller on 16-value blocks), used by the deterministic dither.
-void t2_torch_randn(uint64_t seed, int64_t n, float * out);
+void t2_torch_randn(uint64_t seed, int64_t n, float * out, int n_threads = 1);
 
 // Compute the normalized log-mel features of one (unpadded) audio chunk.
 //   mel_filters: [n_mels][n_fft/2+1], window: [win_length]
