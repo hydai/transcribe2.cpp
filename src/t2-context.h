@@ -53,6 +53,16 @@ bool t2_build_prompt(t2_context * ctx, const char * language, enum t2_transcript
 // First maximum in one nonempty row of decoder logits, including ties.
 int32_t t2_greedy_token(const float * logits, int n_vocab);
 
+struct t2_beam_candidate {
+    float   score;
+    int32_t beam;
+    int32_t token;
+};
+
+// Top 2*N continuations across N beams, ordered by score then by (beam, token).
+std::vector<t2_beam_candidate> t2_beam_candidates(const float * logits, int n_vocab,
+                                                  const std::vector<float> & running_scores, int n_threads);
+
 // greedy decoding of n_seq sequences (decoder slots 0 .. n_seq-1) that all start with `prompt`
 int t2_greedy_decode(t2_context * ctx, const std::vector<int32_t> & prompt, int max_length, int n_seq,
                      const std::vector<bool> & skip, std::vector<std::vector<int32_t>> & generated);

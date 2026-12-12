@@ -37,6 +37,7 @@
 
 #ifdef T2_USE_ACCELERATE
 #include <Accelerate/Accelerate.h>
+#include <dispatch/dispatch.h>
 #endif
 
 // ---------------------------------------------------------------------------
@@ -241,12 +242,6 @@ struct beam_chunk {
     bool                              done       = false;
 };
 
-struct beam_cand {
-    float   score;
-    int32_t beam;
-    int32_t token;
-};
-
 void log_softmax_f32(const float * x, int n, float * out) {
     float mx = -INFINITY;
     for (int i = 0; i < n; ++i) {
@@ -262,37 +257,64 @@ void log_softmax_f32(const float * x, int n, float * out) {
     }
 }
 
-// one step for one chunk: logits [N][V] of the running beams -> parents / tokens of the next running beams
-void beam_step(beam_chunk & bc, const float * logits, int n_vocab, int cur_len, int prompt_len, int max_length,
-               int32_t eos, float length_penalty, int32_t * parents, int32_t * tokens) {
-    const int N = (int) bc.running.size();
-    const int K = 2 * N; // max(2, 1 + n_eos) * num_beams
+} // namespace
 
-    // the top K continuations over all beams (scores = running score + log-prob)
-    std::vector<beam_cand> all;
-    all.reserve((size_t) N * K);
-    std::vector<float> lp(n_vocab);
-    std::vector<int32_t> idx(n_vocab);
-    for (int b = 0; b < N; ++b) {
-        log_softmax_f32(logits + (size_t) b * n_vocab, n_vocab, lp.data());
-        for (int v = 0; v < n_vocab; ++v) {
-            lp[v] += bc.running_scores[b];
-            idx[v] = v;
+std::vector<t2_beam_candidate> t2_beam_candidates(const float * logits, int n_vocab,
+                                                  const std::vector<float> & running_scores, int n_threads) {
+    const int N = (int) running_scores.size();
+    const int K = 2 * N;
+    const int per_beam = std::min(n_vocab, K);
+    std::vector<t2_beam_candidate> all((size_t) N * per_beam);
+    int jobs = 1;
+#ifdef T2_USE_ACCELERATE
+    jobs = std::max(1, std::min(n_threads, N));
+#endif
+    // Each task owns its scratch space and writes only its beams' candidate
+    // ranges. Keep the reduction order within each row unchanged.
+    auto score_rows = [&](size_t job) {
+        std::vector<float> lp(n_vocab);
+        std::vector<int32_t> idx(n_vocab);
+        for (int b = (int) job; b < N; b += jobs) {
+            log_softmax_f32(logits + (size_t) b * n_vocab, n_vocab, lp.data());
+            for (int v = 0; v < n_vocab; ++v) {
+                lp[v] += running_scores[b];
+                idx[v] = v;
+            }
+            std::partial_sort(idx.begin(), idx.begin() + per_beam, idx.end(), [&](int32_t a, int32_t c) {
+                return lp[a] > lp[c] || (lp[a] == lp[c] && a < c);
+            });
+            for (int k = 0; k < per_beam; ++k) {
+                all[(size_t) b * per_beam + k] = { lp[idx[k]], b, idx[k] };
+            }
         }
-        std::partial_sort(idx.begin(), idx.begin() + K, idx.end(), [&](int32_t a, int32_t c) {
-            return lp[a] > lp[c] || (lp[a] == lp[c] && a < c);
+    };
+    if (jobs == 1) {
+        score_rows(0);
+#ifdef T2_USE_ACCELERATE
+    } else {
+        dispatch_apply_f(jobs, DISPATCH_APPLY_AUTO, &score_rows, [](void * ctx, size_t i) {
+            (*static_cast<decltype(score_rows) *>(ctx))(i);
         });
-        for (int k = 0; k < K; ++k) {
-            all.push_back({ lp[idx[k]], b, idx[k] });
-        }
+#endif
     }
-    std::stable_sort(all.begin(), all.end(), [&](const beam_cand & a, const beam_cand & c) {
+    std::stable_sort(all.begin(), all.end(), [&](const t2_beam_candidate & a, const t2_beam_candidate & c) {
         if (a.score != c.score) {
             return a.score > c.score;
         }
         return (int64_t) a.beam * n_vocab + a.token < (int64_t) c.beam * n_vocab + c.token;
     });
     all.resize(K);
+    return all;
+}
+
+namespace {
+
+// one step for one chunk: logits [N][V] of the running beams -> parents / tokens of the next running beams
+void beam_step(beam_chunk & bc, const float * logits, int n_vocab, int cur_len, int prompt_len, int max_length,
+               int32_t eos, float length_penalty, int32_t * parents, int32_t * tokens, int n_threads) {
+    const int N = (int) bc.running.size();
+    const int K = 2 * N; // max(2, 1 + n_eos) * num_beams
+    const auto all = t2_beam_candidates(logits, n_vocab, bc.running_scores, n_threads);
 
     std::vector<bool> hits(K);
     bool all_hit = true;
@@ -340,7 +362,7 @@ void beam_step(beam_chunk & bc, const float * logits, int n_vocab, int cur_len, 
     std::vector<std::vector<int32_t>> new_running(N);
     std::vector<float> new_scores(N);
     for (int i = 0; i < N; ++i) {
-        const beam_cand & c = all[order[i]];
+        const auto & c = all[order[i]];
         new_running[i] = bc.running[c.beam];
         new_running[i].push_back(c.token);
         new_scores[i] = run_scores[order[i]];
@@ -371,7 +393,8 @@ void beam_step(beam_chunk & bc, const float * logits, int n_vocab, int cur_len, 
 
 // Beam search over `n_chunks` chunks whose beams occupy the decoder slots [c*N, c*N + N).
 static int beam_decode(t2_context * ctx, const std::vector<int32_t> & prompt, int max_length, int n_chunks, int N,
-                       float length_penalty, const std::vector<bool> & skip, std::vector<std::vector<int32_t>> & out) {
+                       float length_penalty, const std::vector<bool> & skip, std::vector<std::vector<int32_t>> & out,
+                       int n_threads) {
     auto & rt    = ctx->rt;
     auto & model = ctx->model;
     const int     n_vocab = model.hp.n_vocab;
@@ -412,7 +435,7 @@ static int beam_decode(t2_context * ctx, const std::vector<int32_t> & prompt, in
                 continue;
             }
             beam_step(bc[c], logits.data() + (size_t) c * N * n_vocab, n_vocab, cur_len, P, max_length, eos,
-                      length_penalty, parents.data(), tokens.data());
+                      length_penalty, parents.data(), tokens.data(), n_threads);
             for (int b = 0; b < N; ++b) {
                 src[c * N + b]  = c * N + parents[b];
                 next[c * N + b] = tokens[b];
@@ -584,7 +607,7 @@ static int run(t2_context * ctx, const t2_full_params & params, const float * sa
                 skip[b] = n_frames[b] == 0;
             }
             const int rc = n_beams > 1
-                ? beam_decode(ctx, prompt, max_length, n_group, n_beams, params.length_penalty, skip, tokens)
+                ? beam_decode(ctx, prompt, max_length, n_group, n_beams, params.length_penalty, skip, tokens, n_threads)
                 : t2_greedy_decode(ctx, prompt, max_length, n_group, skip, tokens);
             if (rc != 0) {
                 return -4;

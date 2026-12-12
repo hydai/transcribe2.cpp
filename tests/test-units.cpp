@@ -47,6 +47,36 @@ static void test_greedy_token() {
     }
 }
 
+static void test_beam_candidates() {
+    // Seven beams split unevenly across six tasks. Each row has two tied
+    // maxima, with the same normalizer despite the shift in token indices.
+    const int beams = 7;
+    for (int vocab : { 11, 37, 16384 }) {
+        std::vector<float> logits(beams * vocab, -8.0f);
+        std::vector<float> scores(beams, 0.0f);
+        for (int b = 0; b < beams; ++b) {
+            logits[b * vocab + b] = logits[(b + 1) * vocab - 1] = 0.0f;
+        }
+        auto tied = t2_beam_candidates(logits.data(), vocab, scores, 6);
+        CHECK(tied.size() == 2 * beams);
+        for (int b = 0; b < beams; ++b) {
+            CHECK(tied[2 * b].beam == b && tied[2 * b].token == b);
+            CHECK(tied[2 * b + 1].beam == b && tied[2 * b + 1].token == vocab - 1);
+            scores[b] = (float) (b - beams) * 0.25f;
+            logits[b * vocab + b] = (float) b / 3;
+        }
+        const auto serial = t2_beam_candidates(logits.data(), vocab, scores, 1);
+        for (int threads : { 2, 6, 8 }) {
+            const auto parallel = t2_beam_candidates(logits.data(), vocab, scores, threads);
+            CHECK(serial.size() == parallel.size());
+            for (size_t i = 0; i < serial.size(); ++i) {
+                CHECK(serial[i].beam == parallel[i].beam && serial[i].token == parallel[i].token);
+                CHECK(serial[i].score == parallel[i].score);
+            }
+        }
+    }
+}
+
 static void test_torch_randn() {
     // Exercise the dispatch threshold, uneven block counts and the overlapping
     // final block that PyTorch regenerates when n is not a multiple of 16.
@@ -256,6 +286,7 @@ static void test_vad() {
 
 int main() {
     test_greedy_token();
+    test_beam_candidates();
     test_vad();
     test_torch_randn();
     test_mel_real_fft();
