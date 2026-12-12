@@ -47,6 +47,8 @@ def main():
                 parser.error("-n requires a positive integer")
     if runs < 1:
         parser.error("-n requires a positive integer")
+    # Preserve the extra precision from short, model-free audio loads.
+    digits = 4 if "--audio-only" in args.bench_args else 1
     phases = {"A": [], "B": []}
     print(shlex.join(sys.argv), flush=True)
     expected = None
@@ -69,9 +71,10 @@ def main():
         before.append(a)
         after.append(b)
         changes.append(100 * (1 - b / a))
-        print(f"{i + 1:2} {order}   A {a:8.1f} ms   B {b:8.1f} ms   saved {changes[-1]:+6.2f}%", flush=True)
+        print(f"{i + 1:2} {order}   A {a:8.{digits}f} ms   B {b:8.{digits}f} ms   saved {changes[-1]:+6.2f}%", flush=True)
     for label, values in (("A", before), ("B", after)):
-        print(f"{label} median {statistics.median(values):.2f} ms [{min(values):.1f}, {max(values):.1f}]")
+        print(f"{label} median {statistics.median(values):.{max(2, digits)}f} ms "
+              f"[{min(values):.{digits}f}, {max(values):.{digits}f}]")
         for name in ("mel", "encode", "decode", "align"):
             if all(name in row for row in phases[label]):
                 phase = statistics.median(row[name] for row in phases[label]) / runs
