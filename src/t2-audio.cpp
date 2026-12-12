@@ -19,6 +19,7 @@
 #include <limits>
 
 #ifdef T2_USE_ACCELERATE
+#include <Accelerate/Accelerate.h>
 #include <dispatch/dispatch.h>
 #endif
 
@@ -301,6 +302,29 @@ std::vector<float> t2_resample(const std::vector<float> & in, int sr_in, int sr_
     auto resample = [&](size_t job) {
         const int64_t begin = n_out * (int64_t) job / jobs;
         const int64_t end   = n_out * (int64_t) (job + 1) / jobs;
+#ifdef T2_USE_ACCELERATE
+        // For 48 kHz -> 16 kHz every output uses the same filter. Use
+        // bounded scratch space and retain double precision for the sum.
+        if (L == 1 && M == 3 && end - begin >= 2048) {
+            constexpr int64_t block = 2048;
+            const std::vector<double> filter(table.begin(), table.end());
+            std::vector<double> signal((block - 1) * M + n_taps), result(block);
+            for (int64_t j = begin; j < end; j += block) {
+                const int64_t count = std::min(block, end - j);
+                const int64_t start = j * M - half;
+                const int64_t stop  = (j + count - 1) * M + half + 1;
+                const int64_t lo    = std::max<int64_t>(0, start);
+                const int64_t hi    = std::min(n_in, stop);
+                if (hi < stop) {
+                    std::fill(signal.begin() + (hi - start), signal.begin() + (stop - start), 0.0);
+                }
+                vDSP_vspdp(in.data() + lo, 1, signal.data() + (lo - start), 1, hi - lo);
+                vDSP_desampD(signal.data(), M, filter.data(), result.data(), count, n_taps);
+                vDSP_vdpsp(result.data(), 1, out.data() + j, 1, count);
+            }
+            return;
+        }
+#endif
         std::vector<float> taps(use_table ? 0 : n_taps);
         for (int64_t j = begin; j < end; ++j) {
             const int64_t num  = j * M;

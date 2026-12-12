@@ -276,8 +276,8 @@ static void test_resample() {
     }
     CHECK(err < 1e-3);
 
-    // Compare uneven output partitions with serial, phase-aligned windows.
-    // The extra 0.1 s on each side covers the full sinc filter.
+    // Each phase-aligned 100 ms window plus 10 ms margins stays below
+    // both the dispatch and vDSP thresholds. The margins cover every tap.
     for (int sr : { 44100, 48000 }) {
         std::vector<float> input(4 * sr + 37);
         uint32_t seed = 1;
@@ -286,16 +286,17 @@ static void test_resample() {
             v = (seed >> 9) / 4194304.0f - 1.0f;
         }
         const auto whole = t2_resample(input, sr, 16000);
-        CHECK(whole.size() == input.size() * 16000 / sr);
-        for (int s = 0; s < 4; ++s) {
-            const int start = s == 0 ? 0 : s * sr - sr / 10;
-            const int end = s == 3 ? (int) input.size() : (s + 1) * sr + sr / 10;
+        const size_t expected = input.size() * 16000 / sr;
+        CHECK(whole.size() == expected);
+        for (int s = 0; s < 40; ++s) {
+            const int start = s == 0 ? 0 : s * sr / 10 - sr / 100;
+            const int end = s == 39 ? (int) input.size() : (s + 1) * sr / 10 + sr / 100;
             const std::vector<float> window(input.begin() + start, input.begin() + end);
             const auto part = t2_resample(window, sr, 16000);
-            const size_t offset = s == 0 ? 0 : 1600;
-            const size_t count = s == 3 ? input.size() * 16000 / sr - 48000 : 16000;
-            CHECK(part.size() >= offset + count && whole.size() >= s * 16000 + count &&
-                  memcmp(part.data() + offset, whole.data() + s * 16000, count * sizeof(float)) == 0);
+            const size_t offset = s == 0 ? 0 : 160;
+            const size_t count = s == 39 ? expected - s * 1600 : 1600;
+            CHECK(part.size() >= offset + count && whole.size() >= s * 1600 + count &&
+                  memcmp(part.data() + offset, whole.data() + s * 1600, count * sizeof(float)) == 0);
         }
     }
 }
