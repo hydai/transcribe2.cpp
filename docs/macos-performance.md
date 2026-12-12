@@ -20,6 +20,8 @@
 
 [第九輪](#第九輪實驗)在 Apple Silicon 上分批產生 dither 亂數，並以 libdispatch 執行平行的 FFT 和 mel 濾波。相較第八輪，10.02 秒和 98.58 秒英文的 CPU 特徵抽取分別省 25.22% 和 24.19%，通過波動檢查的 28 對都較快。暖機後的 Metal 純轉錄分別只省 0.39% 和 0.19%，未確認整體加速。
 
+[第十輪](#第十輪實驗)將相鄰兩步 Metal greedy 解碼放進同一張圖，CPU 核對選詞後才沿用第二步。相較第九輪，Nano Q8_0 模型常駐時，10.02 秒和 98.58 秒英文的完整純轉錄分別省 5.62% 和 4.57%，通過波動檢查的兩組各 10/10 對較快。逐次啟動 benchmark，在 98.58 秒英文加上字詞時間戳時省 4.62%，7/8 對較快。
+
 ## 初始實作與待驗證的假設
 
 以下是從程式及 Nano 參考輸出推算的工作量，不能直接換算成加速比例。
@@ -940,3 +942,105 @@ python3 scripts/compare-bench.py --pairs 8 --backend MTL0 \
 - 各版本對照第八輪單執行緒，逐位元檢查 959 組亂數與 768 組特徵。涵蓋 7 個種子、不同長度的尾端、靜音、脈衝與隨機音訊、開關 dither、FFT 長度 16、31、32、256、512、1024 及 1、2、6、16 個執行緒。另用 ASan 和 UBSan 編譯第八輪與最終版的特徵抽取程式，重跑相同比對，未回報錯誤。
 - `mtblock` 的 20 份長檔 JSON 和 `fftjobs` 的 132 份 JSON、31 份 NPY 都與第八輪逐位元相同。比較涵蓋 CPU、Metal、一般轉錄、兩種時間戳和強制對齊。官方樣本文字符合率維持 verbatim 27/28、clean 28/28。
 - 另比較 10 份離線 JSON 和 8 份串流 JSONL，涵蓋 F16、Q8_0、私有記憶體、beam 2 或 4、停用 flash attention 和 dither、長短檔重播、停用 VAD 和前綴。全部與第八輪逐位元相同。串流只檢查輸出，未測延遲。效能數字僅適用於本機的 Nano Q8_0。
+
+## 第十輪實驗
+
+### 將兩步 Metal 解碼放在同一張圖
+
+第九輪 `fftjobs`（`e4a36a5`）的 greedy 解碼每步等候 GPU 完成，再把分數交給 CPU 選詞。第二輪已讓連續步驟重用計算圖，本輪測試能否進一步減少 CPU 和 GPU 互相等候的次數。
+
+- `twin` 是第一個原型。在同一個 32 列的 Metal flash attention KV 區塊內，第一步算完後以 `ggml_argmax` 提供第二步的輸入。兩步各有自己的寫入位置與遮罩，共用音訊的遮罩。保留第一步的全部分數、預測 ID 和第二步的全部分數。若最後一列沒有空間、將到輸出長度上限或無法用 float 精確表示全部 ID，維持單步。
+- [第三輪的同分測試](#未採用的方案與額外對照)發現 Metal 可能選到較後面的最大值。本輪仍以 CPU 的 `t2_greedy_token` 決定輸出。Metal 預測 ID 在讀取 embedding 之前會先限制在有效範圍，避免整列無有效最大值時讀取負索引。如果實際 token、位置或批次大小不符，重新計算該位置並覆寫暫存的 KV。這也讓輸出的每步 logits 可供匯出。
+- `active`（`1f1190f`）保留上述檢查，已結束的 slot 直接沿用預測輸入，仍在解碼的 slot 則以 CPU 選出的 token 核對。這些 slot 不會再輸出文字，重算它們會拖慢尚未完成的片段。尾端 slot 結束時仍縮小批次。要重現 `twin`，將 `t2_greedy_decode` 迴圈中依 `step.next_pos` 選擇輸入的區塊換回 `input.assign(n_active_seq, ctx->vocab.eos_id);`。
+
+用 Nano Q8_0 轉錄兩份英文音訊，從 prompt 開始統計每批實際執行計算圖的次數。短檔產生 35 個 token，兩個版本都只需 19 次。長檔三段分別產生 100、74、92 個 token。`twin` 因已結束的片段有 16 次未能採用預測，另有 1 次批次縮小。`active` 在這份音訊上消除了這些失配。一次失配後，新圖仍可預測下一步，所以少執行的圖數和消除的失配次數不同。
+
+| 音訊 | 邏輯解碼步數 | `fftjobs` 執行圖 | `twin` 執行圖 | `active` 執行圖 | `active` 沿用第二步 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 10.02 秒英文 | 36 | 36 | 19 | 19 | 17 |
+| 98.58 秒英文 | 101 | 101 | 60 | 51 | 50 |
+
+### 測量設定
+
+沿用[原本的 M5 Max、Release 設定和英文音訊](#重現方式)，ggml `4b326040`，後端限定 `MTL0`。Nano 預設 Q8_0，另測 F16。指定 `-t 6 -b 8`，英文用 `-l en`，502.40 秒多語用 `-l auto`。`plain` 是關閉時間戳，`wt` 是 `-wt`。三種量法均不計模型和音檔載入。共 27 組、210 對，16 組、120 對超過波動門檻。
+
+[第十輪逐對數據](macos-decoder.csv)的 `measurement` 區分三種量法。每組依 AB、BA 交錯，每筆為 `runs` 遍的平均，配對節省時間取每對 `100 × (1 − B/A)` 的中位數。任一版組內最大耗時超過最小值 1.25 倍，整組加上 `excluded-`。表中前四個結果欄只計通過檢查的組別，破折號表示沒有通過的組別，最後兩欄包含所有配對。同機有其他 GPU 和編譯工作，第一組短檔逐程序自比即出現 46.8 到 2,260.9 ms 的波動。
+
+### 逐程序的完整轉錄
+
+`measurement=bench` 用 `scripts/compare-bench.py`。分別建置 `e4a36a5` 和 `1f1190f`，把靜態連結的 `transcribe2-bench` 存到 `tmp/fftjobs/` 和 `tmp/active/`。每筆在新程序中載入模型並暖機一次，再量測多次完整的 `t2_full`。短檔為 `en_us-1671__row_000110.wav`。
+
+```sh
+python3 scripts/compare-bench.py --pairs 8 --backend MTL0 \
+    tmp/fftjobs/transcribe2-bench tmp/active/transcribe2-bench -- \
+    -m models/nano-q8_0.gguf -f tmp/long/en_long.wav -l en -t 6 -b 8 -n 3 -wt
+```
+
+| A → B | 精度 | 秒數 | 模式 | A 中位 ms | B 中位 ms | 配對節省時間 | B 較快 | 含干擾的配對節省時間 | 含干擾的 B 較快 |
+| --- | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `fftjobs` → `fftjobs` | Q8_0 | 10.02 | plain | — | — | — | — | −7.85% | 2/6 |
+| `fftjobs` → `fftjobs` | Q8_0 | 98.58 | plain | — | — | — | — | 0.48% | 3/6 |
+| `fftjobs` → `twin` | Q8_0 | 10.02 | plain | — | — | — | — | 4.32% | 6/6 |
+| `fftjobs` → `twin` | Q8_0 | 98.58 | plain | — | — | — | — | −6.55% | 2/6 |
+| `fftjobs` → `active` | Q8_0 | 10.02 | plain | 38.95 | 36.60 | 6.15% | 8/8 | 6.15% | 8/8 |
+| `fftjobs` → `active` | Q8_0 | 98.58 | plain | — | — | — | — | 4.71% | 18/24 |
+| `fftjobs` → `active` | Q8_0 | 98.58 | wt | 180.00 | 170.55 | 4.62% | 7/8 | 4.62% | 7/8 |
+
+共 9 組、64 對，7 組、48 對超過波動門檻。10.02 秒純轉錄每對省 4.68% 到 11.11%。98.58 秒開啟字詞時間戳時，7 對較快，1 對在 0.1 ms 的紀錄精度下相同，配對省時範圍為 0.00% 到 10.25%。同一長檔的純轉錄每筆分別測 3、4、6 遍，三組都未通過檢查。保留這 24 對供參考，長檔純轉錄的主要比較使用下方的常駐測試。
+
+### 常駐模型的完整轉錄
+
+`measurement=live` 讓兩版各在自己的程序載入同一模型、完成一次相同的暖機。按照[第三輪的方式](#未採用的方案與額外對照)，在 `tools/bench/bench.cpp` 暖機之後等待標準輸入，每收到一次指令便從 `t2_reset_timings` 開始執行原有的計時迴圈，印出結果並刷新輸出。控制程序等一版完成才啟動另一版，兩者的推論不重疊。部分組別開始前另外檢查整機負載，等待時間不計入轉錄。
+
+| A → B | 精度 | 秒數 | 模式 | A 中位 ms | B 中位 ms | 配對節省時間 | B 較快 | 含干擾的配對節省時間 | 含干擾的 B 較快 |
+| --- | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `fftjobs` → `fftjobs` | Q8_0 | 10.02 | plain | 39.75 | 39.65 | −0.25% | 2/8 | −0.25% | 2/8 |
+| `fftjobs` → `twin` | Q8_0 | 10.02 | plain | — | — | — | — | 6.36% | 12/18 |
+| `fftjobs` → `twin` | Q8_0 | 98.58 | plain | 176.35 | 171.80 | −0.83% | 3/8 | −0.83% | 3/8 |
+| `fftjobs` → `active` | Q8_0 | 10.02 | plain | 40.05 | 37.75 | 5.62% | 10/10 | 6.05% | 17/18 |
+| `fftjobs` → `active` | Q8_0 | 98.58 | plain | 164.05 | 156.00 | 4.57% | 10/10 | 5.03% | 17/18 |
+| `fftjobs` → `active` | Q8_0 | 98.58 | wt | — | — | — | — | 4.42% | 7/8 |
+| `fftjobs` → `active` | Q8_0 | 502.40 | plain | 799.65 | 776.80 | 2.84% | 4/6 | 2.84% | 4/6 |
+| `fftjobs` → `active` | F16 | 10.02 | plain | 49.40 | 47.40 | 4.92% | 8/8 | 4.92% | 8/8 |
+| `twin` → `active` | Q8_0 | 98.58 | plain | — | — | — | — | 5.41% | 8/14 |
+
+共 13 組、106 對，7 組、56 對超過波動門檻。10.02 秒 Q8_0 同版自比為 −1.00% 到 0.76%。首尾版本直接比較時，短檔省 2.53% 到 6.47%，長檔省 1.57% 到 6.37%。計入受干擾的組別，短檔和長檔仍各有 17/18 對較快。長檔的解碼計時中位數從 74.31 降到 67.28 ms，編碼則從 87.42 到 86.93 ms。這兩個階段的計時各自取中位數。
+
+短檔 F16 的 8 對都較快，省 2.23% 到 8.27%。502.40 秒多語純轉錄只有 4/6 對較快，配對省時從 −6.03% 到 4.63%，不宜推論所有語言都有相同收益。長檔加時間戳和`twin` 與 `active` 互比的常駐測量都超過波動門檻。
+
+### 單獨重播 greedy 解碼
+
+`measurement=decode` 沿用兩個常駐程序。先執行一次完整 `t2_full`，保留最後一批的 cross-attention KV，從 `t2_build_prompt` 重建相同提示。只用能放在同一批且每段都有輸出的英文音訊，分別為 1 和 3 個 slot。計時涵蓋 prompt、逐步解碼、CPU 選詞和結束條件，不重算特徵和編碼。每版先確認重播結果和自己的完整轉錄相同，每筆計時後再比一次最後一遍的 token。兩版的輸出指紋也必須一致。
+
+```cpp
+// After t2_full, with the same prompt and default generation limit.
+const int slots = t2_full_n_segments(ctx);
+std::vector<bool> skip(slots, false);
+std::vector<std::vector<int32_t>> ids, expected;
+for (const auto & segment : ctx->segments) {
+    expected.push_back(segment.tokens);
+}
+auto decode = [&] {
+    return t2_greedy_decode(ctx, prompt, ctx->rt.n_text_ctx, slots, skip, ids) == 0;
+};
+if (!decode() || ids != expected) return 1;
+// In the timed loop, replace run() with decode(). Compare ids after timing.
+```
+
+| A → B | 精度 | 秒數 | 模式 | A 中位 ms | B 中位 ms | 配對節省時間 | B 較快 | 含干擾的配對節省時間 | 含干擾的 B 較快 |
+| --- | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `fftjobs` → `twin` | Q8_0 | 10.02 | plain | — | — | — | — | 3.00% | 5/8 |
+| `fftjobs` → `twin` | Q8_0 | 98.58 | plain | — | — | — | — | −15.26% | 1/8 |
+| `fftjobs` → `active` | Q8_0 | 10.02 | plain | 23.60 | 21.30 | 10.10% | 8/8 | 10.10% | 8/8 |
+| `fftjobs` → `active` | Q8_0 | 98.58 | plain | 75.55 | 65.90 | 12.90% | 8/8 | 12.90% | 8/8 |
+| `twin` → `active` | Q8_0 | 98.58 | plain | 76.90 | 65.60 | 14.07% | 8/8 | 14.07% | 8/8 |
+
+共 5 組、40 對，2 組、16 對超過波動門檻。排除已結束 slot 造成的重算後，與 `twin` 比較，長檔解碼本身省 11.68% 到 14.97%，8/8 對較快。直接和第九輪比較，短檔解碼省 7.73% 到 12.45%，長檔省 9.93% 到 17.04%。兩組都各有 8/8 對較快。完整轉錄還有編碼與其他工作，實際降幅見前兩表。
+
+### 正確性與限制
+
+- Release 單元測試和實機 `metal-inference` 通過。停用 Metal、Accelerate、BLAS 的 Release 單元測試也通過。重建後再對照 benchmark、CLI 和串流程式，確認與計時和輸出驗證用的執行檔逐位元一致。
+- Metal 測試逐步比較重新建圖、重用單步圖和兩步圖的全部 logits，涵蓋 3、2、1 個 slot、32 與 64 列交界、刻意更換輸入 token 後的 KV 覆寫。每個分數的容許誤差為 `1e-5 × (1 + |參考值|)`。另將輸出限制在 1 到 5 個 token，跳過中間片段後逐一比對其餘片段的 token。
+- `twin` 的 20 份長檔 JSON、`active` 的 132 份 JSON 和 31 份 NPY 都和第九輪逐位元相同。NPY 包括短檔每一步的 decoder logits。官方樣本文字符合率維持 verbatim 27/28、clean 28/28。
+- 另比對 10 份離線 JSON 與 8 份串流 JSONL，涵蓋 F16、Q8_0、私有記憶體、beam 2 或 4、停用 flash attention 和 dither、串流長短檔及停用 VAD 和前綴，全部與第九輪逐位元相同。
+- 只有 Metal flash attention 的 greedy 單 token 迴圈會嘗試兩步圖。CPU、停用 flash attention、beam search 與 prompt 仍照原方式解碼。遇到 EOS、同分或批次縮小，可能多算一步。這次沒有量測串流延遲、2B 模型或其他晶片。
