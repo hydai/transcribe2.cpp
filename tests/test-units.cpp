@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -78,6 +79,32 @@ static void test_beam_candidates() {
 }
 
 static void test_torch_randn() {
+    // Compare with the standard engine across both MT wrap points, including
+    // a regenerated tail crossing into the next 624-word block.
+    for (int n : { 226, 227, 228, 609, 623, 624, 625, 1248, 1249, 32771 }) {
+        const uint64_t seed = 0x12345678ffffffffULL - n;
+        std::mt19937 gen((uint32_t) seed);
+        auto uniform = [&]() { return (float) ((gen() & 0xffffffu) / 16777216.0); };
+        std::vector<float> expected(n), actual(n);
+        std::generate(expected.begin(), expected.end(), uniform);
+        auto block = [&](int start) {
+            for (int j = start; j < start + 8; ++j) {
+                const float r = std::sqrt(-2 * std::log(1.0f - expected[j]));
+                const float a = (float) (2.0 * M_PI * expected[j + 8]);
+                expected[j] = r * std::cos(a);
+                expected[j + 8] = r * std::sin(a);
+            }
+        };
+        for (int i = 0; i + 16 <= n; i += 16) {
+            block(i);
+        }
+        if (n % 16) {
+            std::generate(expected.end() - 16, expected.end(), uniform);
+            block(n - 16);
+        }
+        t2_torch_randn(seed, n, actual.data(), 6);
+        CHECK(std::memcmp(expected.data(), actual.data(), n * sizeof(float)) == 0);
+    }
     // Exercise the dispatch threshold, uneven block counts and the overlapping
     // final block that PyTorch regenerates when n is not a multiple of 16.
     for (int n : { 32767, 32768, 160000, 160007 }) {

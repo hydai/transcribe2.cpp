@@ -35,10 +35,79 @@
 // torch.randn (CPU, float32) — aten/src/ATen/native/cpu/DistributionTemplates.h: normal_fill
 // ---------------------------------------------------------------------------
 
-static inline float torch_uniform_float(std::mt19937 & gen) {
-    // at::uniform_real_distribution<float>: 24 random bits scaled to [0, 1)
-    return (float) ((gen() & ((1u << 24) - 1)) * (1.0 / (1u << 24)));
+// at::uniform_real_distribution<float>: 24 random bits scaled to [0, 1)
+static inline float torch_uniform_float(uint32_t bits) {
+    return (bits & 0xffffffu) * 0x1p-24f;
 }
+
+#if defined(T2_USE_ACCELERATE) && defined(__aarch64__)
+// Generate a block at a time so Apple Clang can vectorize the MT19937
+// recurrence and tempering separately, without wrapping indices per sample.
+class torch_uniforms {
+    using mt = std::mt19937;
+    static constexpr int N = mt::state_size;
+    static constexpr int M = mt::shift_size;
+    uint32_t state[N];
+    int pos = N;
+
+    static uint32_t twist(uint32_t a, uint32_t b, uint32_t other) {
+        const uint32_t y = (a & 0x80000000u) | (b & 0x7fffffffu);
+        return other ^ (y >> 1) ^ ((0u - (y & 1u)) & mt::xor_mask);
+    }
+
+    void advance() {
+        // The second range reads words already updated in this block.
+        for (int i = 0; i < N - M; ++i) {
+            state[i] = twist(state[i], state[i + 1], state[i + M]);
+        }
+        for (int i = N - M; i < N - 1; ++i) {
+            state[i] = twist(state[i], state[i + 1], state[i + M - N]);
+        }
+        state[N - 1] = twist(state[N - 1], state[0], state[M - 1]);
+        pos = 0;
+    }
+
+public:
+    explicit torch_uniforms(uint32_t seed) {
+        state[0] = seed;
+        for (int i = 1; i < N; ++i) {
+            const uint32_t x = state[i - 1];
+            state[i] = mt::initialization_multiplier * (x ^ (x >> 30)) + i;
+        }
+    }
+
+    void fill(float * out, int64_t n) {
+        while (n > 0) {
+            if (pos == N) {
+                advance();
+            }
+            const int count = (int) std::min<int64_t>(n, N - pos);
+            for (int i = 0; i < count; ++i) {
+                uint32_t x = state[pos + i];
+                x ^= x >> mt::tempering_u;
+                x ^= (x << mt::tempering_s) & mt::tempering_b;
+                x ^= (x << mt::tempering_t) & mt::tempering_c;
+                x ^= x >> mt::tempering_l;
+                out[i] = torch_uniform_float(x);
+            }
+            pos += count;
+            out += count;
+            n -= count;
+        }
+    }
+};
+#else
+class torch_uniforms {
+    std::mt19937 gen;
+public:
+    explicit torch_uniforms(uint32_t seed) : gen(seed) {}
+    void fill(float * out, int64_t n) {
+        for (int64_t i = 0; i < n; ++i) {
+            out[i] = torch_uniform_float(gen());
+        }
+    }
+};
+#endif
 
 static void torch_normal_fill_16(float * data) {
     for (int j = 0; j < 8; ++j) {
@@ -78,25 +147,22 @@ static void transform_normals(float * out, int64_t n, int n_threads) {
 }
 
 void t2_torch_randn(uint64_t seed, int64_t n, float * out, int n_threads) {
-    std::mt19937 gen((uint32_t) (seed & 0xffffffffu)); // at::mt19937 seeds like std::mt19937
     if (n < 16) {
         // PyTorch uses a different (serial) path for tiny tensors; never needed for real audio
+        std::mt19937 gen((uint32_t) seed);
         std::normal_distribution<float> nd;
         for (int64_t i = 0; i < n; ++i) {
             out[i] = nd(gen);
         }
         return;
     }
-    for (int64_t i = 0; i < n; ++i) {
-        out[i] = torch_uniform_float(gen);
-    }
+    torch_uniforms gen((uint32_t) seed);
+    gen.fill(out, n);
     transform_normals(out, n, n_threads);
     if (n % 16 != 0) {
         // the last 16 values are recomputed from fresh uniforms
         float * p = out + n - 16;
-        for (int i = 0; i < 16; ++i) {
-            p[i] = torch_uniform_float(gen);
-        }
+        gen.fill(p, 16);
         torch_normal_fill_16(p);
     }
 }
