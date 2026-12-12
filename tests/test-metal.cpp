@@ -121,6 +121,29 @@ static bool test_ctc_rows(t2_context & ctx) {
     return true;
 }
 
+static bool test_alignment_progress(t2_context & ctx) {
+    // Exercise forced alignment across groups, including a final chunk too
+    // short for two mel frames. Only the first two chunks reach the encoder.
+    ctx.model.hp.max_clip_s = 1.0f;
+    ctx.model.hp.overlap_s = 0.0f;
+    std::vector<float> pcm(2 * T2_SAMPLE_RATE + 64, 0.01f);
+    std::vector<int> progress;
+    auto params = t2_full_default_params();
+    params.language = "en";
+    params.timestamps = T2_TIMESTAMPS_CTC;
+    params.progress_user_data = &progress;
+    params.progress_callback = [](t2_context *, int pct, void * data) {
+        static_cast<std::vector<int> *>(data)->push_back(pct);
+    };
+    t2_reset_timings(&ctx);
+    if (t2_align(&ctx, params, pcm.data(), (int) pcm.size(), "a b") != 0 ||
+        ctx.rt.n_encode != 2 || t2_full_n_segments(&ctx) != 3 || progress != std::vector<int>{ 33, 66, 100 }) {
+        fprintf(stderr, "Unexpected chunk count or progress during forced alignment\n");
+        return false;
+    }
+    return true;
+}
+
 int main(int argc, char ** argv) {
     if (argc != 2) {
         return 1;
@@ -141,5 +164,5 @@ int main(int argc, char ** argv) {
     }
     // Stale rows from the reference run could conceal a missed indexed write.
     ggml_backend_buffer_clear(ctx->rt.buf_kv, 0);
-    return run(*ctx, true, reference) ? 0 : 1;
+    return run(*ctx, true, reference) && test_alignment_progress(*ctx) ? 0 : 1;
 }

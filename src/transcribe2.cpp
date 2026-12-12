@@ -554,10 +554,13 @@ static int run(t2_context * ctx, const t2_full_params & params, const float * sa
     }
     bool                     aborted  = false;
 
+    // Forced alignment has one chunk per group and no decoder. Keep the
+    // frame count with its chunk so a prepared input can cross that boundary.
+    std::vector<int> frame_counts(n_chunks, -1); // -1: pending, 0: too short
     for (int g0 = 0; g0 < n_chunks && !aborted; g0 += n_batch) {
         const int n_group = std::min(n_batch, n_chunks - g0);
         std::vector<t2_encoder_out> enc(n_group);
-        std::vector<int>            n_frames(n_group, -1); // -1: pending, 0: too short
+        int * n_frames = frame_counts.data() + g0;
 
         auto prepare_mel = [&](int b) {
             const auto & ch = chunks[g0 + b];
@@ -580,7 +583,7 @@ static int run(t2_context * ctx, const t2_full_params & params, const float * sa
                 continue;
             }
             auto prepare_next = [&]() {
-                if (b + 1 < n_group) {
+                if (b + 1 < n_group || (forced && g0 + b + 1 < n_chunks)) {
                     prepare_mel(b + 1);
                 }
             };
