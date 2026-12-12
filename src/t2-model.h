@@ -241,18 +241,21 @@ struct t2_decoder_step {
 struct t2_decoder_graph {
     std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx{ nullptr, ggml_free };
     ggml_cgraph *        gf = nullptr;
-    t2_decoder_step      first, second;
-    std::vector<int32_t> predicted; // token IDs used to compute second.logits
+    static constexpr int max_steps = 4;
+    t2_decoder_step      steps[max_steps];
+    int                  n_steps = 0;
+    int                  next_step = 0;
+    std::vector<int32_t> predicted; // IDs used to compute steps[next_step]
     int                  next_pos = -1; // position of the pending result, or -1
 };
 
 // Run the decoder on `n_seq` sequences (slots 0 .. n_seq-1) of `n_tokens` tokens each ([n_seq][n_tokens]),
 // at positions [n_past, n_past + n_tokens); returns the logits of the last token of each sequence
-// ([n_seq][n_vocab]). With lookahead, Metal can also compute the next position.
-// The next call still supplies its actual tokens, even when it requests no further
-// lookahead. A mismatch discards the pending result and rewrites that KV row.
+// ([n_seq][n_vocab]). steps_left includes this call. Metal can compute several
+// consecutive positions, but each call still supplies its actual tokens. A
+// mismatch discards all remaining results and rewrites the current KV row.
 bool t2_decode(t2_runtime & rt, const t2_model & model, const int32_t * tokens, int n_tokens, int n_past, int n_seq,
-               std::vector<float> & logits, t2_decoder_graph * step = nullptr, bool lookahead = false);
+               std::vector<float> & logits, t2_decoder_graph * step = nullptr, int steps_left = 1);
 
 // Beam search: slot i of the self-attention caches takes the first n_past positions of slot src[i]
 // (i < n_seq).

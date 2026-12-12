@@ -50,6 +50,7 @@ static bool run(t2_context & ctx, bool reuse, std::vector<std::vector<float>> & 
     t2_decoder_graph step;
     std::vector<float> logits;
     int hits = 0;
+    int pending = 0;
     for (int past = 0; past < 67; ) {
         const int n = past == 0 ? 6 : 1;
         const int batch = past < 17 ? 3 : past < 40 ? 2 : 1;
@@ -62,19 +63,27 @@ static bool run(t2_context & ctx, bool reuse, std::vector<std::vector<float>> & 
                 const float * row = reference[past - 1].data() + i * model.hp.n_vocab;
                 ids[i] = t2_greedy_token(row, model.hp.n_vocab);
             }
-            // Force incorrect predictions, then check the overwritten KV
-            // entries on all following calls. Slot 2 drops at position 17.
-            if (past == 9 || past == 12) {
+            // Reject the second step, then the last step of the new graph.
+            // All later logits must reflect the overwritten KV rows.
+            if (past == 7 || past == 6 + t2_decoder_graph::max_steps) {
                 ids[0] = (ids[0] + 1) % model.hp.n_vocab;
+                if (lookahead && (step.next_pos != past || step.predicted == ids)) {
+                    fprintf(stderr, "Expected a prediction mismatch at %d\n", past);
+                    return false;
+                }
             }
         }
         const bool hit = step.next_pos == past && step.predicted == ids;
-        if (!t2_decode(rt, model, ids.data(), n, past, batch, logits, reuse && past ? &step : nullptr, lookahead)) {
+        const int remaining = lookahead ? 67 - past : 1;
+        if (!t2_decode(rt, model, ids.data(), n, past, batch, logits, reuse && past ? &step : nullptr, remaining)) {
             return false;
         }
         if (lookahead && past) {
-            const bool expect_next = !hit && (past + 1) % rt.kv_align != 0;
-            if (step.next_pos != (expect_next ? past + 1 : -1)) {
+            if (!hit) {
+                pending = std::min({ remaining, t2_decoder_graph::max_steps, rt.kv_align - past % rt.kv_align });
+            }
+            --pending;
+            if (pending != step.n_steps - step.next_step || step.next_pos != (pending ? past + 1 : -1)) {
                 fprintf(stderr, "Unexpected lookahead state at %d\n", past);
                 return false;
             }

@@ -223,7 +223,7 @@ int t2_greedy_decode(t2_context * ctx, const std::vector<int32_t> & prompt, int 
         if (n_active_seq == 0) {
             break;
         }
-        if (!t2_decode(rt, model, input.data(), 1, n_past, n_active_seq, logits, &step, n_past + 2 < max_length)) {
+        if (!t2_decode(rt, model, input.data(), 1, n_past, n_active_seq, logits, &step, max_length - n_past - 1)) {
             return -1;
         }
         ++n_past;
