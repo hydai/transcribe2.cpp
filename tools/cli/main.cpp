@@ -288,6 +288,54 @@ struct cli_audio {
     }
 };
 
+#if defined(__APPLE__) && defined(GGML_USE_METAL)
+static bool regular_file(const std::string & path) {
+    struct stat st;
+    return stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode);
+}
+
+// At most one file is in flight. Its path lives in the immutable argument
+// list and the worker never touches the model or the current audio buffer.
+class audio_prefetch {
+    dispatch_group_t group = nullptr;
+    const std::string * path = nullptr;
+    cli_audio next;
+
+public:
+    audio_prefetch() = default;
+    audio_prefetch(const audio_prefetch &) = delete;
+    audio_prefetch & operator=(const audio_prefetch &) = delete;
+
+    ~audio_prefetch() {
+        if (group) {
+            dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+            dispatch_release(group);
+        }
+    }
+
+    void start(const std::string & file) {
+        if (!regular_file(file)) return;
+        if (!group) group = dispatch_group_create();
+        path = &file;
+        dispatch_group_async_f(group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), this, [](void * arg) {
+            auto * job = static_cast<audio_prefetch *>(arg);
+            job->next.load(*job->path);
+        });
+    }
+
+    cli_audio take(const std::string & file) {
+        if (path) {
+            dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+            path = nullptr;
+            return std::move(next);
+        }
+        cli_audio audio;
+        audio.load(file);
+        return audio;
+    }
+};
+#endif
+
 int main(int argc, char ** argv) {
     cli_params p;
     if (!parse_args(argc, argv, p)) {
@@ -307,31 +355,14 @@ int main(int argc, char ** argv) {
     cp.n_threads  = p.n_threads;
     cp.flash_attn = p.flash_attn;
     cp.n_batch    = p.n_batch;
-    cli_audio first;
-    bool preloaded = false;
 #if defined(__APPLE__) && defined(GGML_USE_METAL)
-    // Keep model initialization on the calling thread. Only start local
-    // files early so a failed model load never has to wait for a pipe.
-    auto regular = [](const std::string & path) {
-        struct stat st;
-        return stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode);
-    };
-    auto load_first = [&] { first.load(p.files.front()); };
-    dispatch_group_t group = nullptr;
-    if (cp.use_gpu && regular(p.model) && regular(p.files.front())) {
-        group = dispatch_group_create();
-        dispatch_group_async_f(group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
-                               &load_first, [](void * arg) { (*static_cast<decltype(load_first) *>(arg))(); });
-    }
+    audio_prefetch input;
+    if (cp.use_gpu && regular_file(p.model)) input.start(p.files.front());
+    // A later input may be an output of the current file. Preserve the
+    // original ordering whenever the CLI can write files.
+    const bool lookahead = cp.use_gpu && !p.out_txt && !p.out_json && !p.out_srt && !p.out_vtt;
 #endif
     t2_context * ctx = t2_init_from_file(p.model.c_str(), cp);
-#if defined(__APPLE__) && defined(GGML_USE_METAL)
-    if (group) {
-        dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
-        dispatch_release(group);
-        preloaded = true;
-    }
-#endif
     if (!ctx) {
         fprintf(stderr, "error: failed to load %s\n", p.model.c_str());
         return 1;
@@ -348,14 +379,15 @@ int main(int argc, char ** argv) {
     fp.n_threads       = p.n_threads;
 
     int rc = 0;
-    for (const auto & file : p.files) {
+    for (size_t i = 0; i < p.files.size(); ++i) {
+        const auto & file = p.files[i];
+#if defined(__APPLE__) && defined(GGML_USE_METAL)
+        cli_audio audio = input.take(file);
+        if (lookahead && i + 1 < p.files.size()) input.start(p.files[i + 1]);
+#else
         cli_audio audio;
-        if (preloaded) {
-            audio = std::move(first);
-            preloaded = false;
-        } else {
-            audio.load(file);
-        }
+        audio.load(file);
+#endif
         if (!audio.pcm) {
             fprintf(stderr, "error: failed to read %s\n", file.c_str());
             rc = 1;

@@ -40,6 +40,15 @@ def main():
             if result.stdout != first + second or result.stderr.count(b"error: failed to read ") != 1:
                 raise RuntimeError(f"Unexpected audio error handling for {paths}: {result.stderr!r}")
 
+        # The first transcript replaces a valid WAV before it becomes the
+        # second input. Reading that WAV early would incorrectly succeed.
+        prefix = Path(tmp) / "later"
+        later = prefix.with_suffix(".txt")
+        later.write_bytes(b.read_bytes())
+        result = run("-otxt", "-of", prefix, a, later, status=1)
+        if result.stdout != first or b"error: failed to read " not in result.stderr:
+            raise RuntimeError(f"Unexpected input/output order: {result.stderr!r}")
+
         # A missing writer must not block the model error path.
         if hasattr(os, "mkfifo"):
             pipe = Path(tmp) / "input"
