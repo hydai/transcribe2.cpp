@@ -6,8 +6,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
+#include <utility>
 #include <vector>
+
+#if defined(__APPLE__) && defined(GGML_USE_METAL)
+#include <dispatch/dispatch.h>
+#include <sys/stat.h>
+#endif
 
 struct cli_params {
     std::string              model;
@@ -269,6 +276,18 @@ static bool write_file(const std::string & path, const std::string & content) {
     return true;
 }
 
+struct cli_audio {
+    std::unique_ptr<float, decltype(&t2_free_audio)> pcm{nullptr, t2_free_audio};
+    int n = 0;
+
+    void load(const std::string & path) {
+        float * samples = nullptr;
+        if (t2_load_audio_file(path.c_str(), &samples, &n) == 0) {
+            pcm.reset(samples);
+        }
+    }
+};
+
 int main(int argc, char ** argv) {
     cli_params p;
     if (!parse_args(argc, argv, p)) {
@@ -288,7 +307,31 @@ int main(int argc, char ** argv) {
     cp.n_threads  = p.n_threads;
     cp.flash_attn = p.flash_attn;
     cp.n_batch    = p.n_batch;
+    cli_audio first;
+    bool preloaded = false;
+#if defined(__APPLE__) && defined(GGML_USE_METAL)
+    // Keep model initialization on the calling thread. Only start local
+    // files early so a failed model load never has to wait for a pipe.
+    auto regular = [](const std::string & path) {
+        struct stat st;
+        return stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode);
+    };
+    auto load_first = [&] { first.load(p.files.front()); };
+    dispatch_group_t group = nullptr;
+    if (cp.use_gpu && regular(p.model) && regular(p.files.front())) {
+        group = dispatch_group_create();
+        dispatch_group_async_f(group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+                               &load_first, [](void * arg) { (*static_cast<decltype(load_first) *>(arg))(); });
+    }
+#endif
     t2_context * ctx = t2_init_from_file(p.model.c_str(), cp);
+#if defined(__APPLE__) && defined(GGML_USE_METAL)
+    if (group) {
+        dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+        dispatch_release(group);
+        preloaded = true;
+    }
+#endif
     if (!ctx) {
         fprintf(stderr, "error: failed to load %s\n", p.model.c_str());
         return 1;
@@ -306,19 +349,26 @@ int main(int argc, char ** argv) {
 
     int rc = 0;
     for (const auto & file : p.files) {
-        float * pcm = nullptr;
-        int     n   = 0;
-        if (t2_load_audio_file(file.c_str(), &pcm, &n) != 0) {
+        cli_audio audio;
+        if (preloaded) {
+            audio = std::move(first);
+            preloaded = false;
+        } else {
+            audio.load(file);
+        }
+        if (!audio.pcm) {
             fprintf(stderr, "error: failed to read %s\n", file.c_str());
             rc = 1;
             continue;
         }
+        const int n = audio.n;
         if (!p.no_prints) {
             fprintf(stderr, "\n%s: %.2f s of audio, language %s, %s mode\n", file.c_str(), n / (double) T2_SAMPLE_RATE,
                     p.language.c_str(), p.clean ? "clean" : "verbatim");
         }
-        const int res = p.align ? t2_align(ctx, fp, pcm, n, p.align_text.c_str()) : t2_full(ctx, fp, pcm, n);
-        t2_free_audio(pcm);
+        const int res = p.align ? t2_align(ctx, fp, audio.pcm.get(), n, p.align_text.c_str()) :
+                                  t2_full(ctx, fp, audio.pcm.get(), n);
+        audio.pcm.reset();
         if (res != 0) {
             fprintf(stderr, "error: transcription of %s failed (%d)\n", file.c_str(), res);
             rc = 1;
