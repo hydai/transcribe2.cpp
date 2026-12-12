@@ -343,7 +343,7 @@ static void test_resample() {
 
     // Each phase-aligned 100 ms window plus 10 ms margins stays below
     // both the dispatch and vDSP thresholds. The margins cover every tap.
-    for (int sr : { 44100, 48000 }) {
+    for (int sr : { 32000, 44100, 48000, 96000, 192000 }) {
         std::vector<float> input(4 * sr + 37);
         uint32_t seed = 1;
         for (float & v : input) {

@@ -303,10 +303,11 @@ std::vector<float> t2_resample(const std::vector<float> & in, int sr_in, int sr_
         const int64_t begin = n_out * (int64_t) job / jobs;
         const int64_t end   = n_out * (int64_t) (job + 1) / jobs;
 #ifdef T2_USE_ACCELERATE
-        // For 48 kHz -> 16 kHz every output uses the same filter. Use
-        // bounded scratch space and retain double precision for the sum.
-        if (L == 1 && M == 3 && end - begin >= 2048) {
-            constexpr int64_t block = 2048;
+        // Integer decimation uses a single filter. Bound the scratch
+        // space for each worker even for unusual input rates.
+        constexpr int64_t block = 2048;
+        constexpr int64_t max_stride = 12; // up to 192 kHz -> 16 kHz
+        if (L == 1 && M <= max_stride && end - begin >= block) {
             const std::vector<double> filter(table.begin(), table.end());
             std::vector<double> signal((block - 1) * M + n_taps), result(block);
             for (int64_t j = begin; j < end; j += block) {
