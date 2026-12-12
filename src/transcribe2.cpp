@@ -588,7 +588,7 @@ static int run(t2_context * ctx, const t2_full_params & params, const float * sa
                 }
             };
             if (!t2_encode(ctx->rt, model, feats.data(), n_frames[b], align_out, forced ? -1 : b * n_beams, n_beams,
-                           enc[b], prepare_next, forced ? &fa_classes.ids : nullptr)) {
+                           enc[b], prepare_next, forced ? &fa_classes.ids : nullptr, !forced)) {
                 return -3;
             }
             if (forced) {
@@ -634,7 +634,12 @@ static int run(t2_context * ctx, const t2_full_params & params, const float * sa
                     std::vector<t2_timed_word> timed;
                     std::vector<std::string>   unaligned;
                     std::string                err;
-                    t2_align_chunk(ap, targets, enc[b].ctc_logits.data(), enc[b].n_enc, hp.n_ctc_vocab, vocab.blank_id,
+                    t2_align_classes classes;
+                    classes.init(targets, vocab.blank_id);
+                    if (!t2_project_ctc(ctx->rt, model, enc[b], classes.ids)) {
+                        return -3;
+                    }
+                    t2_align_chunk(ap, targets, classes, enc[b].ctc_logits.data(), enc[b].n_enc, enc[b].n_ctc,
                                    align_out == T2_ALIGN_OUT_BOUNDARY ? enc[b].bnd_logits.data() : nullptr,
                                    enc[b].n_mel, timed, unaligned, err);
                     for (auto & w : timed) {

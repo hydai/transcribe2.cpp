@@ -175,7 +175,9 @@ static bool transcribe_buffer(t2_stream * st, const std::vector<int32_t> & prefi
     std::vector<t2_timed_word> timed;
     std::vector<std::string>   unaligned;
     std::string                err;
-    t2_align_chunk(ap, targets, st->enc.ctc_logits.data(), st->enc.n_enc, hp.n_ctc_vocab, ctx->vocab.blank_id,
+    t2_align_classes classes;
+    classes.init(targets, ctx->vocab.blank_id);
+    t2_align_chunk(ap, targets, classes, st->enc.ctc_logits.data(), st->enc.n_enc, st->enc.n_ctc,
                    align_out == T2_ALIGN_OUT_BOUNDARY ? st->enc.bnd_logits.data() : nullptr, st->enc.n_mel, timed,
                    unaligned, err);
     ctx->rt.t_align_us += t2_time_us() - t_al;

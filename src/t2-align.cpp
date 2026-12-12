@@ -453,11 +453,9 @@ static bool align_row(const t2_align_params & p, const float * lp_in, int num_fr
 // one chunk (transcription)
 // ===========================================================================
 
-void t2_align_chunk(const t2_align_params & p, const std::vector<t2_align_word> & words, const float * ctc_logits,
-                    int n_enc, int n_ctc, int32_t blank, const float * bnd_logits, int n_mel,
+void t2_align_chunk(const t2_align_params & p, const std::vector<t2_align_word> & words, const t2_align_classes & classes,
+                    const float * ctc_logits, int n_enc, int n_ctc, const float * bnd_logits, int n_mel,
                     std::vector<t2_timed_word> & timed, std::vector<std::string> & unaligned, std::string & error) {
-    t2_align_classes classes;
-    classes.init(words, blank);
     std::vector<t2_align_chunk_data> chunks(1);
     if (classes.ids.size() > 1) {
         t2_align_collect(classes, ctc_logits, n_enc, n_ctc, n_mel, p.subsampling_factor, bnd_logits, chunks[0]);

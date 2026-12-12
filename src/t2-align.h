@@ -60,16 +60,7 @@ struct t2_align_params {
     int    min_duration       = 6;
 };
 
-// Time `words` on one audio chunk (transformers' _align_row + _time_words):
-//   ctc_logits: [n_enc][n_ctc] raw logits of the word timestamp head
-//   bnd_logits: [n_mel][2] raw logits of the word boundary head (nullptr: CTC times only)
-// On failure `error` is set and the words are reported as unaligned.
-void t2_align_chunk(const t2_align_params & p, const std::vector<t2_align_word> & words, const float * ctc_logits,
-                    int n_enc, int n_ctc, int32_t blank, const float * bnd_logits, int n_mel,
-                    std::vector<t2_timed_word> & timed, std::vector<std::string> & unaligned, std::string & error);
-
-// Alignment of one text over the chunks of long audio (forced alignment). The scores of
-// the CTC head are kept only for the classes of the text and the blank.
+// Shared by single-chunk timestamps and multi-chunk forced alignment.
 struct t2_align_classes {
     std::vector<int32_t> ids; // sorted class ids (the labels of the text and the blank)
     int32_t              blank_index = -1;
@@ -77,6 +68,14 @@ struct t2_align_classes {
     void    init(const std::vector<t2_align_word> & words, int32_t blank);
     int32_t index(int32_t id) const; // position of `id` in `ids`
 };
+
+// Time `words` on one audio chunk (transformers' _align_row + _time_words):
+//   ctc_logits: [n_enc][n_ctc] raw logits in vocabulary or classes.ids order
+//   bnd_logits: [n_mel][2] raw logits of the word boundary head (nullptr: CTC times only)
+// On failure `error` is set and the words are reported as unaligned.
+void t2_align_chunk(const t2_align_params & p, const std::vector<t2_align_word> & words, const t2_align_classes & classes,
+                    const float * ctc_logits, int n_enc, int n_ctc, const float * bnd_logits, int n_mel,
+                    std::vector<t2_timed_word> & timed, std::vector<std::string> & unaligned, std::string & error);
 
 struct t2_align_chunk_data {
     int                n_frames = 0; // frames of the CTC head on this chunk

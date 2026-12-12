@@ -723,13 +723,14 @@ static ggml_tensor * attention(ggml_context * ctx, ggml_tensor * q, ggml_tensor 
 // ===========================================================================
 
 struct enc_graph {
-    ggml_cgraph * gf       = nullptr;
-    ggml_tensor * mel      = nullptr; // input [n_mels, T_mel]
-    ggml_tensor * pos      = nullptr; // input [T_enc]
-    ggml_tensor * ctc_w    = nullptr; // optional inputs for the requested CTC rows
-    ggml_tensor * ctc_b    = nullptr;
-    ggml_tensor * ctc      = nullptr; // output [n_ctc, T_enc]
-    ggml_tensor * bnd      = nullptr; // output [2, T_mel]
+    ggml_cgraph * gf         = nullptr;
+    ggml_tensor * mel        = nullptr; // input [n_mels, T_mel]
+    ggml_tensor * pos        = nullptr; // input [T_enc]
+    ggml_tensor * ctc_w      = nullptr; // optional inputs for the requested CTC rows
+    ggml_tensor * ctc_b      = nullptr;
+    ggml_tensor * ctc_hidden = nullptr; // encoder output saved for post-decode projection
+    ggml_tensor * ctc        = nullptr; // output [n_ctc, T_enc]
+    ggml_tensor * bnd        = nullptr; // output [2, T_mel]
     std::vector<std::pair<std::string, ggml_tensor *>> dumps;
     int n_enc = 0;
 };
@@ -790,8 +791,24 @@ static ggml_tensor * conv1d_taps(ggml_context * ctx, ggml_tensor * x, ggml_tenso
     return b ? ggml_add(ctx, y, b) : y;
 }
 
+static void build_ctc(ggml_context * ctx, const t2_model & model, ggml_tensor * h_ts, int n_ctc_rows, enc_graph & g) {
+    if (n_ctc_rows > 0) {
+        g.ctc_w = ggml_new_tensor_2d(ctx, model.ctc_w->type, model.ctc_w->ne[0], n_ctc_rows);
+        g.ctc_b = ggml_new_tensor_1d(ctx, model.ctc_b->type, n_ctc_rows);
+        ggml_set_input(g.ctc_w);
+        ggml_set_input(g.ctc_b);
+        g.ctc = linear(ctx, h_ts, g.ctc_w, g.ctc_b);
+    } else {
+        g.ctc = linear(ctx, h_ts, model.ctc_w, model.ctc_b);
+    }
+    ggml_set_name(g.ctc, "ctc_logits");
+    ggml_set_output(g.ctc);
+    ggml_build_forward_expand(g.gf, g.ctc);
+}
+
 static bool build_encoder(ggml_context * ctx, const t2_runtime & rt, const t2_model & model, int n_mel,
-                          int align_outputs, int slot, int n_slots, bool dump, int n_ctc_rows, enc_graph & g) {
+                          int align_outputs, int slot, int n_slots, bool dump, int n_ctc_rows, bool defer_ctc,
+                          enc_graph & g) {
     const auto & hp = model.hp;
     g.gf = ggml_new_graph_custom(ctx, T2_MAX_NODES, false);
 
@@ -924,18 +941,12 @@ static bool build_encoder(ggml_context * ctx, const t2_runtime & rt, const t2_mo
 
     // ---- alignment heads ----
     if (align_outputs != T2_ALIGN_OUT_NONE && h_ts) {
-        if (n_ctc_rows > 0) {
-            g.ctc_w = ggml_new_tensor_2d(ctx, model.ctc_w->type, model.ctc_w->ne[0], n_ctc_rows);
-            g.ctc_b = ggml_new_tensor_1d(ctx, model.ctc_b->type, n_ctc_rows);
-            ggml_set_input(g.ctc_w);
-            ggml_set_input(g.ctc_b);
-            g.ctc = linear(ctx, h_ts, g.ctc_w, g.ctc_b);
+        if (defer_ctc) {
+            g.ctc_hidden = h_ts;
+            ggml_set_output(g.ctc_hidden);
         } else {
-            g.ctc = linear(ctx, h_ts, model.ctc_w, model.ctc_b);
+            build_ctc(ctx, model, h_ts, n_ctc_rows, g);
         }
-        ggml_set_name(g.ctc, "ctc_logits");
-        ggml_set_output(g.ctc);
-        ggml_build_forward_expand(g.gf, g.ctc);
     }
     if (align_outputs == T2_ALIGN_OUT_BOUNDARY && h_bnd) {
         const int A   = hp.n_align_state;
@@ -988,9 +999,68 @@ static std::vector<float> tensor_to_vec(ggml_tensor * t) {
     return v;
 }
 
+static bool alloc_encoder_graph(t2_runtime & rt, const t2_model & model, enc_graph & g,
+                                const std::vector<int32_t> * ctc_ids) {
+    ggml_backend_sched_reset(rt.sched);
+    if (g.ctc_w) {
+        ggml_backend_sched_set_tensor_backend(rt.sched, g.ctc_w, rt.backend_gpu);
+        ggml_backend_sched_set_tensor_backend(rt.sched, g.ctc_b, rt.backend_gpu);
+    }
+    if (!ggml_backend_sched_alloc_graph(rt.sched, g.gf)) {
+        T2_LOG_ERROR("%s: failed to allocate graph\n", __func__);
+        return false;
+    }
+    if (g.ctc_w) {
+        // Preserve the original quantization and the order used by the aligner.
+        const auto * weights = static_cast<const uint8_t *>(model.ctc_w->data);
+        const auto * bias = static_cast<const float *>(model.ctc_b->data);
+        const size_t row = model.ctc_w->nb[1];
+        for (int i = 0; i < g.ctc_w->ne[1]; ++i) {
+            const int32_t id = (*ctc_ids)[i];
+            if (id < 0 || id >= model.ctc_w->ne[1] || id >= ggml_nelements(model.ctc_b)) {
+                T2_LOG_ERROR("%s: invalid CTC class %d\n", __func__, id);
+                return false;
+            }
+            ggml_backend_tensor_set(g.ctc_w, weights + id * row, i * row, row);
+            ggml_backend_tensor_set(g.ctc_b, bias + id, i * sizeof(float), sizeof(float));
+        }
+    }
+    return true;
+}
+
+bool t2_project_ctc(t2_runtime & rt, const t2_model & model, t2_encoder_out & out, const std::vector<int32_t> & ids) {
+    if (out.ctc_hidden.empty() || ids.size() <= 1) {
+        return true; // already projected, or no labels besides blank
+    }
+    if (out.ctc_hidden.size() != (size_t) out.n_enc * model.ctc_w->ne[0]) {
+        T2_LOG_ERROR("%s: incompatible CTC input dimensions\n", __func__);
+        return false;
+    }
+    // The decoder reuses the encoder graph storage. Build a fresh projection
+    // only after its final step, in the same class order as the aligner.
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx(
+        ggml_init({ rt.graph_meta.size(), rt.graph_meta.data(), true }), ggml_free);
+    enc_graph g;
+    g.gf = ggml_new_graph_custom(ctx.get(), 64, false);
+    auto * h = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, model.ctc_w->ne[0], out.n_enc);
+    ggml_set_input(h);
+    build_ctc(ctx.get(), model, h, (int) ids.size(), g);
+    if (!alloc_encoder_graph(rt, model, g, &ids)) {
+        return false;
+    }
+    ggml_backend_tensor_set(h, out.ctc_hidden.data(), 0, ggml_nbytes(h));
+    if (ggml_backend_sched_graph_compute(rt.sched, g.gf) != GGML_STATUS_SUCCESS) {
+        T2_LOG_ERROR("%s: CTC projection failed\n", __func__);
+        return false;
+    }
+    out.n_ctc = (int) ids.size();
+    out.ctc_logits = tensor_to_vec(g.ctc);
+    return true;
+}
+
 bool t2_encode(t2_runtime & rt, const t2_model & model, const float * mel, int n_frames, int align_outputs, int slot,
                int n_slots, t2_encoder_out & out, const std::function<void()> & prepare_next,
-               const std::vector<int32_t> * ctc_ids) {
+               const std::vector<int32_t> * ctc_ids, bool defer_ctc) {
     const int64_t t_start = t2_time_us();
     const bool    dump    = t2_dump_dir() != nullptr;
     n_slots = std::max(1, n_slots);
@@ -1002,47 +1072,21 @@ bool t2_encode(t2_runtime & rt, const t2_model & model, const float * mel, int n
     ggml_init_params ip  = { rt.graph_meta.size(), rt.graph_meta.data(), true };
     ggml_context *   ctx = ggml_init(ip);
 
-    // A known transcript only needs its labels and blank. Read raw GGUF rows
-    // only from memory mapped by this model, never from private GPU buffers.
-    int n_ctc_rows = 0;
-    if (slot < 0 && !dump && ctc_ids && !ctc_ids->empty() && uses_metal(rt) && model.mapped_weights &&
-        ctc_ids->size() < (size_t) model.hp.n_ctc_vocab && model.ctc_w && model.ctc_b &&
-        ggml_is_contiguous(model.ctc_w) && ggml_is_contiguous(model.ctc_b) && model.ctc_b->type == GGML_TYPE_F32) {
-        n_ctc_rows = (int) ctc_ids->size();
-    }
+    // Only mapped weights can be read directly. Forced alignment can select
+    // rows now. Offline transcription can retain the smaller state across decode.
+    const bool select_ctc = align_outputs != T2_ALIGN_OUT_NONE && !dump && uses_metal(rt) && model.mapped_weights &&
+                            model.ctc_w && model.ctc_b && ggml_is_contiguous(model.ctc_w) &&
+                            ggml_is_contiguous(model.ctc_b) && model.ctc_b->type == GGML_TYPE_F32;
+    const int n_ctc_rows = select_ctc && slot < 0 && ctc_ids && ctc_ids->size() < (size_t) model.hp.n_ctc_vocab
+                         ? (int) ctc_ids->size() : 0;
     enc_graph g;
-    if (!build_encoder(ctx, rt, model, n_frames, align_outputs, slot, n_slots, dump, n_ctc_rows, g)) {
+    if (!build_encoder(ctx, rt, model, n_frames, align_outputs, slot, n_slots, dump, n_ctc_rows,
+                       select_ctc && slot >= 0 && defer_ctc, g) || !alloc_encoder_graph(rt, model, g, ctc_ids)) {
         ggml_free(ctx);
         return false;
     }
 
-    ggml_backend_sched_reset(rt.sched);
-    if (g.ctc_w) {
-        ggml_backend_sched_set_tensor_backend(rt.sched, g.ctc_w, rt.backend_gpu);
-        ggml_backend_sched_set_tensor_backend(rt.sched, g.ctc_b, rt.backend_gpu);
-    }
-    if (!ggml_backend_sched_alloc_graph(rt.sched, g.gf)) {
-        T2_LOG_ERROR("%s: failed to allocate the encoder graph\n", __func__);
-        ggml_free(ctx);
-        return false;
-    }
     ggml_backend_tensor_set(g.mel, mel, 0, ggml_nbytes(g.mel));
-    if (g.ctc_w) {
-        // Preserve the original quantization and the order used by the aligner.
-        const auto * weights = static_cast<const uint8_t *>(model.ctc_w->data);
-        const auto * bias = static_cast<const float *>(model.ctc_b->data);
-        const size_t row = model.ctc_w->nb[1];
-        for (int i = 0; i < n_ctc_rows; ++i) {
-            const int32_t id = (*ctc_ids)[i];
-            if (id < 0 || id >= model.ctc_w->ne[1] || id >= ggml_nelements(model.ctc_b)) {
-                T2_LOG_ERROR("%s: invalid CTC class %d\n", __func__, id);
-                ggml_free(ctx);
-                return false;
-            }
-            ggml_backend_tensor_set(g.ctc_w, weights + id * row, i * row, row);
-            ggml_backend_tensor_set(g.ctc_b, bias + id, i * sizeof(float), sizeof(float));
-        }
-    }
     {
         std::vector<int32_t> pos(g.n_enc);
         for (int i = 0; i < g.n_enc; ++i) {
@@ -1070,7 +1114,11 @@ bool t2_encode(t2_runtime & rt, const t2_model & model, const float * mel, int n
     out.n_mel = n_frames;
     out.n_ctc = g.ctc ? (int) g.ctc->ne[0] : 0;
     out.ctc_logits.clear();
+    out.ctc_hidden.clear();
     out.bnd_logits.clear();
+    if (g.ctc_hidden) {
+        out.ctc_hidden = tensor_to_vec(g.ctc_hidden);
+    }
     if (g.ctc) {
         out.ctc_logits = tensor_to_vec(g.ctc);
     }

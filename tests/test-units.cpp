@@ -201,11 +201,11 @@ static void test_ctc_word_times() {
             CHECK(timed[2].t0 == 0.40 && timed[2].t1 == 0.46);
         }
     };
-    t2_align_chunk({}, words, logits, 6, 5, 4, nullptr, 46, timed, unaligned, error);
-    check_times();
-
     t2_align_classes classes;
     classes.init(words, 4);
+    t2_align_chunk({}, words, classes, logits, 6, 5, nullptr, 46, timed, unaligned, error);
+    check_times();
+
     std::vector<t2_align_chunk_data> chunks(2);
     t2_align_collect(classes, logits, 3, 5, 24, 8, nullptr, chunks[0]);
     t2_align_collect(classes, logits + 3 * 5, 3, 5, 22, 8, nullptr, chunks[1]);
@@ -223,9 +223,10 @@ static void test_ctc_word_times() {
     check_times();
 
     // Two adjacent equal labels need a blank, forcing each frame to split in two.
-    t2_align_chunk({}, words, logits + 4 * 5, 2, 5, 4, nullptr, 16, timed, unaligned, error);
+    t2_align_chunk({}, words, classes, logits + 4 * 5, 2, 5, nullptr, 16, timed, unaligned, error);
     CHECK(error.empty() && timed.size() == 3 && timed[1].t0 == 0.08 && timed[2].t1 == 0.16);
-    t2_align_chunk({}, {}, nullptr, 0, 5, 4, nullptr, 0, timed, unaligned, error);
+    classes.init({}, 4);
+    t2_align_chunk({}, {}, classes, nullptr, 0, 5, nullptr, 0, timed, unaligned, error);
     CHECK(error.empty() && unaligned.empty() && timed.empty());
 }
 

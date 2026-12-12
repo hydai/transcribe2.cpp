@@ -93,6 +93,24 @@ static bool test_ctc_rows(t2_context & ctx) {
         full.n_ctc != vocab || full.n_enc == 0 || full.bnd_logits.empty()) {
         return false;
     }
+    // Transcription has no labels at encode time. Force scheduler reuse
+    // before supplying them and compare with the full projection below.
+    t2_encoder_out deferred;
+    if (!t2_encode(ctx.rt, ctx.model, mel.data(), frames, T2_ALIGN_OUT_BOUNDARY, 0, 1, deferred, {}, nullptr, true) ||
+        deferred.n_enc != full.n_enc || deferred.bnd_logits != full.bnd_logits ||
+        deferred.n_ctc != (ctx.model.mapped_weights ? 0 : vocab) ||
+        deferred.ctc_hidden.size() != (ctx.model.mapped_weights ? (size_t) full.n_enc * ctx.model.hp.n_enc_state : 0) ||
+        deferred.ctc_logits.size() != (size_t) deferred.n_enc * deferred.n_ctc) {
+        fprintf(stderr, "Unexpected pre-decode CTC output\n");
+        return false;
+    }
+    // Streaming does not opt in. It must still get the entire head immediately.
+    t2_encoder_out eager;
+    if (!t2_encode(ctx.rt, ctx.model, mel.data(), frames, T2_ALIGN_OUT_CTC, 0, 1, eager) ||
+        !eager.ctc_hidden.empty() || eager.ctc_logits != full.ctc_logits || !eager.bnd_logits.empty()) {
+        fprintf(stderr, "Unexpected eager CTC output\n");
+        return false;
+    }
     for (int count : { 1, 33, 129 }) {
         std::vector<int32_t> ids;
         for (int i = 0; i < count - 1; ++i) {
@@ -104,6 +122,11 @@ static bool test_ctc_rows(t2_context & ctx) {
             out.n_enc != full.n_enc || out.bnd_logits != full.bnd_logits ||
             out.n_ctc != (ctx.model.mapped_weights ? count : vocab)) {
             fprintf(stderr, "Unexpected CTC output for %d requested rows: %d columns\n", count, out.n_ctc);
+            return false;
+        }
+        if (!t2_project_ctc(ctx.rt, ctx.model, deferred, ids) ||
+            (count > 1 && (deferred.n_ctc != out.n_ctc || deferred.ctc_logits != out.ctc_logits))) {
+            fprintf(stderr, "Unexpected post-decode CTC output for %d requested rows\n", count);
             return false;
         }
         for (int t = 0; t < out.n_enc; ++t) {
