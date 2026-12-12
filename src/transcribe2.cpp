@@ -165,6 +165,7 @@ int t2_greedy_decode(t2_context * ctx, const std::vector<int32_t> & prompt, int 
     std::vector<bool> done = skip;
     int n_past = (int) prompt.size();
     int n_active_seq = n_seq; // sequences in the batch: up to the last unfinished one
+    t2_decoder_graph step;
     while (true) {
         if (dump && !done[0]) {
             dump_logits.insert(dump_logits.end(), logits.begin(), logits.begin() + n_vocab);
@@ -193,7 +194,7 @@ int t2_greedy_decode(t2_context * ctx, const std::vector<int32_t> & prompt, int 
         if (n_active_seq == 0) {
             break;
         }
-        if (!t2_decode(rt, model, input.data(), 1, n_past, n_active_seq, logits)) {
+        if (!t2_decode(rt, model, input.data(), 1, n_past, n_active_seq, logits, &step)) {
             return -1;
         }
         ++n_past;

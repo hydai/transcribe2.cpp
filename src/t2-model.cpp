@@ -993,18 +993,8 @@ bool t2_encode(t2_runtime & rt, const t2_model & model, const float * mel, int n
 // decoder (batched over the slots)
 // ===========================================================================
 
-struct dec_graph {
-    ggml_cgraph * gf         = nullptr;
-    ggml_tensor * ids        = nullptr; // [n_tokens * n_seq]
-    ggml_tensor * pos        = nullptr; // [n_tokens]
-    ggml_tensor * mask       = nullptr; // causal and padding mask [n_kv, n_tokens]
-    ggml_tensor * cross_mask = nullptr; // mask past each chunk's end [T, n_tokens, 1, n_seq]
-    ggml_tensor * logits     = nullptr; // [n_vocab, n_seq]
-    int           n_cross    = 0;       // encoder frames attended, including padding
-};
-
 static void build_decoder(ggml_context * ctx, const t2_runtime & rt, const t2_model & model, int n_tokens, int n_past,
-                          int n_seq, dec_graph & g) {
+                          int n_seq, bool indexed, t2_decoder_graph & g) {
     const auto & hp    = model.hp;
     const int    hd    = hp.dec_head_dim;
     const int    H     = hp.n_dec_head;
@@ -1033,7 +1023,10 @@ static void build_decoder(ggml_context * ctx, const t2_runtime & rt, const t2_mo
     g.pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, nt);
     ggml_set_name(g.pos, "dec_pos");
     ggml_set_input(g.pos);
-    if (n_tokens > 1 || n_kv > n_past + n_tokens) {
+    // Reuse the RoPE positions as KV write indices. Even the last position
+    // of a tile needs the same mask input, filled with zeros on that step.
+    ggml_tensor * rows = indexed ? ggml_reshape_2d(ctx, g.pos, n_tokens, n_seq) : nullptr;
+    if (indexed || n_tokens > 1 || n_kv > n_past + n_tokens) {
         g.mask = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, n_kv, n_tokens);
         ggml_set_name(g.mask, "dec_mask");
         ggml_set_input(g.mask);
@@ -1066,13 +1059,14 @@ static void build_decoder(ggml_context * ctx, const t2_runtime & rt, const t2_mo
 
             ggml_tensor * kc = rt.self_k[il];
             ggml_tensor * vc = rt.self_v[il];
-            ggml_tensor * k_dst = ggml_view_3d(ctx, kc, hd * Hkv, n_tokens, n_seq, kc->nb[1], kc->nb[2],
-                                               (size_t) n_past * kc->nb[1]);
-            ggml_build_forward_expand(g.gf, ggml_cpy(ctx, ggml_reshape_3d(ctx, k, hd * Hkv, n_tokens, n_seq), k_dst));
+            auto write_cache = [&](ggml_tensor * cache, ggml_tensor * src) {
+                ggml_tensor * dst = ggml_view_3d(ctx, cache, hd * Hkv, indexed ? n_kv : n_tokens, n_seq,
+                                                 cache->nb[1], cache->nb[2], indexed ? 0 : (size_t) n_past * cache->nb[1]);
+                ggml_build_forward_expand(g.gf, indexed ? ggml_set_rows(ctx, dst, src, rows) : ggml_cpy(ctx, src, dst));
+            };
+            write_cache(kc, ggml_reshape_3d(ctx, k, hd * Hkv, n_tokens, n_seq));
             if (fa) {
-                ggml_tensor * v_dst = ggml_view_3d(ctx, vc, hd * Hkv, n_tokens, n_seq, vc->nb[1], vc->nb[2],
-                                                   (size_t) n_past * vc->nb[1]);
-                ggml_build_forward_expand(g.gf, ggml_cpy(ctx, v, v_dst));
+                write_cache(vc, v);
             } else {
                 ggml_tensor * v_dst = ggml_view_3d(ctx, vc, n_tokens, hd * Hkv, n_seq, vc->nb[1], vc->nb[2],
                                                    (size_t) n_past * ggml_element_size(vc));
@@ -1128,7 +1122,7 @@ static void build_decoder(ggml_context * ctx, const t2_runtime & rt, const t2_mo
 }
 
 bool t2_decode(t2_runtime & rt, const t2_model & model, const int32_t * tokens, int n_tokens, int n_past, int n_seq,
-               std::vector<float> & logits) {
+               std::vector<float> & logits, t2_decoder_graph * step) {
     const int64_t t_start = t2_time_us();
     if (n_past + n_tokens > rt.n_text_ctx) {
         T2_LOG_ERROR("%s: decoder context full (%d + %d > %d)\n", __func__, n_past, n_tokens, rt.n_text_ctx);
@@ -1139,16 +1133,20 @@ bool t2_decode(t2_runtime & rt, const t2_model & model, const int32_t * tokens, 
         return false;
     }
 
-    ggml_init_params ip  = { rt.graph_meta.size(), rt.graph_meta.data(), true };
-    ggml_context *   ctx = ggml_init(ip);
-    dec_graph g;
-    build_decoder(ctx, rt, model, n_tokens, n_past, n_seq, g);
-
-    ggml_backend_sched_reset(rt.sched);
-    if (!ggml_backend_sched_alloc_graph(rt.sched, g.gf)) {
-        T2_LOG_ERROR("%s: failed to allocate the decoder graph\n", __func__);
-        ggml_free(ctx);
-        return false;
+    // Only Metal flash attention has fixed-size KV tiles. Encoder lengths
+    // stay fixed within the greedy loop, but trailing sequences can finish.
+    const bool indexed = step && n_tokens == 1 && rt.kv_align > 1;
+    t2_decoder_graph local;
+    auto & g = indexed ? *step : local;
+    if (!g.gf || g.ids->ne[0] != n_seq || !g.mask || g.mask->ne[0] != GGML_PAD(n_past + n_tokens, rt.kv_align)) {
+        ggml_backend_sched_reset(rt.sched);
+        g = {};
+        g.ctx.reset(ggml_init({ rt.graph_meta.size(), rt.graph_meta.data(), true }));
+        build_decoder(g.ctx.get(), rt, model, n_tokens, n_past, n_seq, indexed, g);
+        if (!ggml_backend_sched_alloc_graph(rt.sched, g.gf)) {
+            T2_LOG_ERROR("%s: failed to allocate the decoder graph\n", __func__);
+            return false;
+        }
     }
     ggml_backend_tensor_set(g.ids, tokens, 0, ggml_nbytes(g.ids));
     {
@@ -1186,12 +1184,10 @@ bool t2_decode(t2_runtime & rt, const t2_model & model, const int32_t * tokens, 
     }
     if (ggml_backend_sched_graph_compute(rt.sched, g.gf) != GGML_STATUS_SUCCESS) {
         T2_LOG_ERROR("%s: decoder graph compute failed\n", __func__);
-        ggml_free(ctx);
         return false;
     }
     logits.resize((size_t) model.hp.n_vocab * n_seq);
     ggml_backend_tensor_get(g.logits, logits.data(), 0, logits.size() * sizeof(float));
-    ggml_free(ctx);
 
     rt.t_decode_us += t2_time_us() - t_start;
     rt.n_decode++;

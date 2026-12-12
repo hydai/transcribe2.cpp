@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -218,11 +219,24 @@ enum t2_align_outputs {
 bool t2_encode(t2_runtime & rt, const t2_model & model, const float * mel, int n_frames, int align_outputs,
                int slot, int n_slots, t2_encoder_out & out, const std::function<void()> & prepare_next = {});
 
+// The scheduler and graph_meta are shared. Keep a step graph only for consecutive
+// single-token calls in one greedy loop, with no encoder or KV reorder in between.
+struct t2_decoder_graph {
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx{ nullptr, ggml_free };
+    ggml_cgraph * gf         = nullptr;
+    ggml_tensor * ids        = nullptr; // [n_tokens * n_seq]
+    ggml_tensor * pos        = nullptr; // [n_tokens * n_seq]
+    ggml_tensor * mask       = nullptr; // causal and padding mask [n_kv, n_tokens]
+    ggml_tensor * cross_mask = nullptr; // mask past each chunk's end [T, n_tokens, 1, n_seq]
+    ggml_tensor * logits     = nullptr; // [n_vocab, n_seq]
+    int           n_cross    = 0;       // encoder frames attended, including padding
+};
+
 // Run the decoder on `n_seq` sequences (slots 0 .. n_seq-1) of `n_tokens` tokens each ([n_seq][n_tokens]),
 // at positions [n_past, n_past + n_tokens); returns the logits of the last token of each sequence
 // ([n_seq][n_vocab]).
 bool t2_decode(t2_runtime & rt, const t2_model & model, const int32_t * tokens, int n_tokens, int n_past, int n_seq,
-               std::vector<float> & logits);
+               std::vector<float> & logits, t2_decoder_graph * step = nullptr);
 
 // Beam search: slot i of the self-attention caches takes the first n_past positions of slot src[i]
 // (i < n_seq).
