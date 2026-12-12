@@ -46,6 +46,38 @@ static void test_torch_randn() {
     }
 }
 
+static void test_mel_real_fft() {
+    t2_mel_config cfg;
+    cfg.n_fft = cfg.win_length = cfg.hop_length = 16;
+    cfg.n_mels = 3;
+    cfg.preemphasis = 0.0f;
+    cfg.log_guard = 1.0f; // make the FFT scale observable after normalization
+    std::vector<float> filters(3 * 9), window(16, 1.0f), pcm(64), mel;
+    filters[0] = filters[9 + 4] = filters[18 + 8] = 1.0f; // DC, bin 4, Nyquist
+    // The first centered frame starts eight samples before the signal.
+    pcm[0] = pcm[8] = pcm[9] = pcm[24] = pcm[40] = pcm[42] = 1.0f;
+    pcm[25] = -1.0f;
+    CHECK(t2_compute_features(cfg, filters.data(), window.data(), pcm.data(), pcm.size(), false, 1, mel) == 4);
+    CHECK(mel.size() == 12);
+    if (mel.size() != 12) {
+        return;
+    }
+    const float power[3][4] = { { 1, 4, 0, 4 }, { 1, 2, 2, 0 }, { 1, 0, 4, 4 } };
+    for (int b = 0; b < 3; ++b) {
+        double sum = 0.0, sum_sq = 0.0;
+        for (float p : power[b]) {
+            const double x = std::log(1.0 + p);
+            sum += x;
+            sum_sq += x * x;
+        }
+        const double den = std::sqrt((sum_sq - sum * sum / 4) / 3) + cfg.norm_eps;
+        for (int t = 0; t < 4; ++t) {
+            const double ref = (std::log(1.0 + power[b][t]) - sum / 4) / den;
+            CHECK(std::fabs(mel[t * 3 + b] - ref) < 1e-5);
+        }
+    }
+}
+
 static void test_unicode() {
     CHECK(t2_nfkc_casefold("Straße") == "strasse");
     CHECK(t2_nfkc_casefold("ＡＢＣ") == "abc");  // fullwidth -> ASCII
@@ -74,6 +106,47 @@ static void test_ctc_align() {
     CHECK(!t2_ctc_forced_align(lp.data(), 2, C, { 0, 0 }, 2, path));
     CHECK(t2_ctc_forced_align(lp.data(), 3, C, { 0, 0 }, 2, path));
     CHECK((path == std::vector<int32_t>{ 0, 2, 0 }));
+}
+
+static void test_ctc_word_times() {
+    // Repeated label 3, blank 4 and label 1. Class 0 is unreachable even
+    // though it has the highest logit. Per-frame offsets must cancel.
+    const std::vector<t2_align_word> words = { { "a", { 3 } }, { "a", { 3 } }, { "b", { 1 } } };
+    const int path[] = { 3, 4, 4, 4, 3, 1 };
+    float logits[6 * 5];
+    for (int t = 0; t < 6; ++t) {
+        for (int c = 0; c < 5; ++c) {
+            logits[t * 5 + c] = 1000.0f * (t - 3) + (c == 0 ? 10.0f : c == path[t] ? 5.0f : 0.0f);
+        }
+    }
+    std::vector<t2_timed_word> timed;
+    std::vector<std::string> unaligned;
+    std::string error;
+    auto check_times = [&]() {
+        CHECK(error.empty() && unaligned.empty());
+        CHECK(timed.size() == 3);
+        if (timed.size() == 3) {
+            CHECK(timed[0].t0 == 0.00 && timed[0].t1 == 0.08);
+            CHECK(timed[1].t0 == 0.32 && timed[1].t1 == 0.40);
+            CHECK(timed[2].t0 == 0.40 && timed[2].t1 == 0.46);
+        }
+    };
+    t2_align_chunk({}, words, logits, 6, 5, 4, nullptr, 46, timed, unaligned, error);
+    check_times();
+
+    t2_align_classes classes;
+    classes.init(words, 4);
+    std::vector<t2_align_chunk_data> chunks(2);
+    t2_align_collect(classes, logits, 3, 5, 24, 8, nullptr, chunks[0]);
+    t2_align_collect(classes, logits + 3 * 5, 3, 5, 22, 8, nullptr, chunks[1]);
+    t2_align_text({}, words, classes, chunks, timed, unaligned, error);
+    check_times();
+
+    // Two adjacent equal labels need a blank, forcing each frame to split in two.
+    t2_align_chunk({}, words, logits + 4 * 5, 2, 5, 4, nullptr, 16, timed, unaligned, error);
+    CHECK(error.empty() && timed.size() == 3 && timed[1].t0 == 0.08 && timed[2].t1 == 0.16);
+    t2_align_chunk({}, {}, nullptr, 0, 5, 4, nullptr, 0, timed, unaligned, error);
+    CHECK(error.empty() && unaligned.empty() && timed.empty());
 }
 
 static void test_split_audio() {
@@ -152,8 +225,10 @@ static void test_vad() {
 int main() {
     test_vad();
     test_torch_randn();
+    test_mel_real_fft();
     test_unicode();
     test_ctc_align();
+    test_ctc_word_times();
     test_split_audio();
     test_resample();
     test_word_boundaries();
