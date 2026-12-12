@@ -18,6 +18,8 @@
 
 [第八輪](#第八輪實驗)讓一般離線轉錄等文字產生後，再由 Metal 計算需要的 CTC 分數。Nano Q8_0 加字詞時間戳，502.40 秒多語音訊的暖機後轉錄省 2.27%，5/6 對較快。完整 CLI 的峰值記憶體在 24/24 對都下降，98.58 秒英文和 502.40 秒多語音訊的配對降幅中位數分別是 94.55 和 181.46 MiB。短檔與串流沒有確認速度改善。
 
+[第九輪](#第九輪實驗)在 Apple Silicon 上分批產生 dither 亂數，並以 libdispatch 執行平行的 FFT 和 mel 濾波。相較第八輪，10.02 秒和 98.58 秒英文的 CPU 特徵抽取分別省 25.22% 和 24.19%，通過波動檢查的 28 對都較快。暖機後的 Metal 純轉錄分別只省 0.39% 和 0.19%，未確認整體加速。
+
 ## 初始實作與待驗證的假設
 
 以下是從程式及 Nano 參考輸出推算的工作量，不能直接換算成加速比例。
@@ -802,3 +804,139 @@ python3 scripts/compare-startup.py --pairs 6 \
 - 最終版相較 `lookahead`，132 份既有 JSON 與 31 份 NPY 逐位元一致。一般轉錄與官方樣本的文字符合率維持 verbatim 27/28、clean 28/28。`T2_DUMP_DIR` 會走完整投影，延後投影另由 Metal 測試和未啟用 dump 的實際轉錄驗證。
 - 另比對 10 份離線 JSON，包括兩種時間戳下的私有記憶體、F16、beam 2 或 4、單段 batch、停用 flash attention 和 dither。串流檔案重播另比對 8 份完整 JSON 事件，含預設更新、停用 VAD 和前綴、F16 及長檔。另驗證 69 份強制對齊 JSON。輸出均與第七輪逐位元一致。
 - 本輪只測了這台 M5 Max 與 Nano。峰值記憶體下降是保留改動的主要理由。長檔在部分測量下小幅加速，不能由局部重播推算其他音訊、晶片或 2B 模型的效能。
+
+## 第九輪實驗
+
+### Dither 和 mel 的排程
+
+以第八輪 `offline`（`2759330`）為基準，保留原來的 FFT、濾波器、正規化和 Box–Muller 計算。兩次改動都先與前一版比較，再直接比較第一版和最後一版。
+
+- `mtblock`（`52fea8c`）在啟用 Accelerate 的 Apple Silicon 上，以 624 個狀態值為一批更新 MT19937。先處理索引 0 到 226，再用已更新的值處理索引 227 到 622，最後處理跨界的一個。把產生輸出值的計算移到獨立迴圈後，Apple Clang 21 的 `-Rpass=loop-vectorize` 確認三個迴圈每次都能處理 4 個值。仍取種子低 32 位和輸出低 24 位，尾端不足 16 個時繼續取同一序列的下 16 個值。少於 16 個樣本及其他平台沿用標準函式庫的引擎。
+- `fftjobs`（`4ff73da`）在啟用 Accelerate 時用 `dispatch_apply_f` 執行各段的 FFT 和 mel 濾波，省下反覆建立和回收執行緒的開銷。依原有分法切幀，每個工作各有自己的 FFT plan 和暫存空間，全部完成才正規化。單執行緒和 64 幀以內的輸入走原路徑。未啟用 Accelerate 時仍使用 `std::thread`。
+
+沿用[同一台 M5 Max 和 Release 設定](#重現方式)，使用 Nano Q8_0、16 kHz 單聲道的 `en_us-1671__row_000110.wav` 和 `en_long.wav`。每組依 AB、BA 交錯，每對計算 `100 × (1 − B/A)`，再取中位數。若任一版組內最大耗時超過最小值的 1.25 倍，整組加上 `excluded-`。表中 A、B 中位數、配對省時和 B 較快次數只計通過檢查的組別，破折號代表沒有合格組。末兩欄和 CSV 保留所有配對，包括同機另有編譯和 GPU 工作時的測量。
+
+### CPU 特徵抽取
+
+[逐對數據](macos-features.csv)中的 `mel` 包括 dither、預加重、FFT、mel 投影和正規化，`clean` 是停用 dither 的同一流程，與文字清理無關。`noise` 單測 `t2_torch_randn`。2 秒以下的輸入取自短檔開頭。0.50 秒只含 8,000 個樣本，共 50 幀，FFT 沒有分工。長檔每遍依序處理 3 段，表中時間為三段合計。執行緒欄為指定的上限。
+
+| A → B | 秒數 | 模式 | 執行緒 | A 中位 ms | B 中位 ms | 配對省時 | B 較快 | 全部配對省時 | 全部 B 較快 |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `offline` → `offline` | 98.58 | clean | 6 | — | — | — | — | 1.48% | 4/8 |
+| `offline` → `offline` | 1.00 | mel | 6 | 0.1614 | 0.1607 | 0.33% | 6/10 | 0.33% | 11/20 |
+| `offline` → `offline` | 10.02 | mel | 6 | — | — | — | — | 0.25% | 22/42 |
+| `offline` → `offline` | 98.58 | mel | 6 | — | — | — | — | −4.20% | 2/8 |
+| `offline` → `offline` | 98.58 | noise | 6 | — | — | — | — | −0.15% | 4/8 |
+| `offline` → `mtblock` | 0.50 | mel | 6 | — | — | — | — | 8.85% | 12/18 |
+| `offline` → `mtblock` | 10.02 | mel | 6 | 0.7787 | 0.6232 | 19.30% | 10/10 | 20.49% | 57/60 |
+| `offline` → `mtblock` | 98.58 | mel | 6 | 8.7586 | 6.7753 | 19.99% | 8/8 | 22.75% | 53/58 |
+| `offline` → `mtblock` | 10.02 | noise | 1 | 1.9572 | 1.4862 | 25.52% | 10/10 | 25.52% | 10/10 |
+| `offline` → `mtblock` | 98.58 | noise | 6 | 3.8564 | 2.0456 | 47.17% | 16/16 | 44.78% | 49/50 |
+| `mtblock` → `fftjobs` | 10.02 | clean | 6 | — | — | — | — | 10.56% | 37/52 |
+| `mtblock` → `fftjobs` | 98.58 | clean | 6 | — | — | — | — | 14.51% | 8/10 |
+| `mtblock` → `fftjobs` | 0.64 | mel | 6 | 0.1157 | 0.1156 | 0.34% | 13/20 | 0.34% | 13/20 |
+| `mtblock` → `fftjobs` | 0.65 | mel | 6 | 0.1087 | 0.0960 | 13.25% | 20/20 | 13.25% | 20/20 |
+| `mtblock` → `fftjobs` | 1.00 | mel | 6 | 0.1532 | 0.1355 | 10.56% | 10/10 | 9.57% | 15/20 |
+| `mtblock` → `fftjobs` | 2.00 | mel | 6 | — | — | — | — | 8.54% | 15/20 |
+| `mtblock` → `fftjobs` | 10.02 | mel | 6 | — | — | — | — | 6.48% | 46/62 |
+| `mtblock` → `fftjobs` | 98.58 | mel | 6 | 6.6299 | 6.4674 | 3.45% | 7/8 | 0.45% | 34/62 |
+| `offline` → `fftjobs` | 0.50 | mel | 6 | 0.1177 | 0.1111 | 4.85% | 13/18 | 7.27% | 34/42 |
+| `offline` → `fftjobs` | 1.00 | mel | 6 | 0.1550 | 0.1271 | 17.57% | 10/10 | 18.55% | 20/20 |
+| `offline` → `fftjobs` | 10.02 | mel | 6 | 1.1411 | 0.8455 | 25.22% | 10/10 | 24.85% | 51/52 |
+| `offline` → `fftjobs` | 98.58 | mel | 6 | 9.5201 | 7.1754 | 24.19% | 18/18 | 23.78% | 38/42 |
+
+共 80 組、704 對，其中 62 組、536 對超過波動門檻。每筆多次重複仍可能遇到負載變化。10.02 秒的基準自比沒有一組通過檢查，全部 42 對的省時中位數為 0.25%。以下將逐項影響和直接比較分開解讀。
+
+- **分批產生亂數**對 dither 的影響最大。長檔只計產生亂數的時間時省 47.17%，16/16 對較快。計入完整特徵抽取時，短檔省 19.30%、長檔省 19.99%。加回所有受干擾的組別，仍分別有 57/60 和 53/58 對較快。
+- 為了分辨**重用執行緒**在哪些長度有效，從短檔截取前 0.64、0.65、1 和 2 秒，各以每筆 600 遍測兩組，第二組反轉音訊長度的測試順序。64 幀的單執行緒對照差 0.34%。65 幀開始分成兩個工作，20/20 對都較快，省 2.98% 到 17.27%，中位數 13.25%，每次約省 15 µs。1 秒的原版自比差 0.33%，改排程後省 10.56%。長檔的改善較小，通過檢查的一組省 3.45%，計入所有 62 對只省 0.45%，其中一組高負載時 8/8 對都較慢。保留此修改的主要依據是短片段的可重現收益。
+- **兩項合計**在 10.02 秒和 98.58 秒的配對耗時差中位數為 0.284 和 2.150 ms，配對省時範圍為 23.26% 到 27.68% 和 18.12% 到 29.58%。加回所有受干擾的樣本，仍分別省 24.85% 和 23.78%。各版本比較在不同時段執行，合計數據用首尾版本直接配對。
+
+<details>
+<summary>重現兩版 CPU 比較</summary>
+
+沿用[第四輪的切段方式](#特徵抽取)，以 `t2_load_audio` 讀入 PCM。模型、音訊和分段在計時前準備好。以下指令取出首尾兩版的 `src/t2-mel.cpp`，用不同的函式名稱編譯。將這兩個物件檔與第八輪的靜態程式庫連結到同一個計時程式。
+
+```sh
+mkdir -p tmp
+git show 2759330:src/t2-mel.cpp > tmp/mel-a.cpp
+git show 4ff73da:src/t2-mel.cpp > tmp/mel-b.cpp
+for side in a b; do
+    c++ -O3 -DNDEBUG -std=gnu++17 -DT2_USE_ACCELERATE -Isrc \
+        -Dt2_torch_randn=noise_${side} -Dt2_compute_features=mel_${side} \
+        -c tmp/mel-${side}.cpp -o tmp/mel-${side}.o
+done
+```
+
+以下是計時迴圈，`model` 和 `hp` 取自 CPU 載入的 Nano。兩版各暖機一遍，逐段用 `memcmp` 檢查相同長度的 float 陣列，計時後再檢查一次。`hash64` 是對各段依序串接的輸出位元組做 FNV-1a。`runs` 是每筆重複的遍數。組名結尾的 `host` 和 `host2` 到 `host7` 代表直接在主機執行，其他組在同台 Mac 的檔案系統沙箱內跑相同的 arm64 執行檔。
+
+```cpp
+// At file scope, after including t2-mel.h
+decltype(t2_compute_features) mel_a, mel_b;
+decltype(t2_torch_randn) noise_a, noise_b;
+
+// Inside the benchmark, after setup
+decltype(&t2_compute_features) mel[] = { mel_a, mel_b };
+decltype(&t2_torch_randn) gen[] = { noise_a, noise_b };
+const bool noise = mode == "noise", dither = mode != "clean";
+std::vector<float> buf[2];
+for (int i = 0; i < pairs; ++i) {
+    double ms[2];
+    for (int side : { i % 2, 1 - i % 2 }) {
+        auto & v = buf[side];
+        auto start = std::chrono::steady_clock::now();
+        for (int r = 0; r < runs; ++r) {
+            for (auto ch : chunks) {
+                int64_t n = ch.end - ch.start;
+                if (noise) {
+                    v.resize(n);
+                    gen[side](n, n, v.data(), workers);
+                } else {
+                    mel[side](hp.mel, model.mel_filters.data(), model.window.data(),
+                              pcm.data() + ch.start, n, dither, workers, v);
+                }
+            }
+        }
+        auto elapsed = std::chrono::steady_clock::now() - start;
+        ms[side] = std::chrono::duration<double, std::milli>(elapsed).count() / runs;
+    }
+    std::printf("%.7f %.7f\n", ms[0], ms[1]);
+}
+```
+
+</details>
+
+### 暖機後的 Metal 推論
+
+[完整推論逐對數據](macos-features-bench.csv)使用 `scripts/compare-bench.py`，每對交錯啟動兩個靜態連結的 `transcribe2-bench`，檢查後端為 `MTL0`。固定 `-l en -t 6 -b 8`，`runs` 對應 `-n`。只量暖機後的推論，不計模型和音檔載入。`plain` 為一般轉錄，`wt` 加字詞時間戳，`forced-ctc` 使用[第七輪相同逐字稿](#重現強制對齊)做 165 詞的強制對齊，略過文字解碼。
+
+```sh
+python3 scripts/compare-bench.py --pairs 8 --backend MTL0 \
+    tmp/offline/transcribe2-bench tmp/fftjobs/transcribe2-bench -- \
+    -m models/nano-q8_0.gguf -f tmp/long/en_long.wav -l en -t 6 -b 8 -n 6
+```
+
+| A → B | 秒數 | 模式 | 執行緒 | A 中位 ms | B 中位 ms | 配對省時 | B 較快 | 全部配對省時 | 全部 B 較快 |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `offline` → `offline` | 98.58 | forced-ctc | 6 | — | — | — | — | 1.29% | 6/8 |
+| `offline` → `offline` | 10.02 | plain | 6 | — | — | — | — | −5.39% | 4/12 |
+| `offline` → `mtblock` | 10.02 | plain | 6 | 41.05 | 41.60 | −2.56% | 2/6 | 0.59% | 6/12 |
+| `offline` → `mtblock` | 98.58 | plain | 6 | 148.00 | 149.05 | 0.00% | 3/6 | 1.16% | 8/12 |
+| `mtblock` → `fftjobs` | 10.02 | plain | 6 | 39.15 | 39.05 | 0.38% | 3/6 | 0.38% | 6/12 |
+| `mtblock` → `fftjobs` | 98.58 | plain | 6 | 153.30 | 152.50 | 1.27% | 3/6 | −5.33% | 4/12 |
+| `offline` → `fftjobs` | 98.58 | forced-ctc | 6 | — | — | — | — | 1.10% | 11/18 |
+| `offline` → `fftjobs` | 10.02 | plain | 6 | 39.00 | 38.65 | 0.39% | 5/8 | 0.39% | 5/8 |
+| `offline` → `fftjobs` | 98.58 | plain | 6 | 159.70 | 176.80 | 0.19% | 9/16 | −0.40% | 12/24 |
+| `offline` → `fftjobs` | 98.58 | wt | 6 | 183.35 | 180.90 | 1.81% | 3/6 | 1.81% | 3/6 |
+
+共 18 組、124 對，其中 10 組、70 對超過波動門檻。第一組短檔同版自比的單次平均時間從 74.1 到 956.9 ms，重測仍有一側超過 1.25 倍。`forced-ctc` 的自比和兩組 A/B 都未通過檢查。
+
+長檔純轉錄在每筆 4 遍時配對省時中位數為 −1.25%，每筆 6 遍時為 0.37%。兩組的基準耗時中位數分別為 152.45、189.35 ms。合併後每對先相減的中位數只省 0.35 ms，配對省時範圍是 −18.59% 到 5.86%。表中的兩個耗時中位數各自排序，直接相減會丟失配對關係。加入受干擾的一組後，兩版在 24 對中各贏 12 對，配對省時中位數為 −0.40%。
+
+短檔純轉錄和長檔字詞時間戳的配對省時範圍分別是 −8.42% 到 11.26%、−3.61% 到 7.36%。第二輪已讓部分特徵抽取和編碼重疊，CPU 端節省的時間未必能完整反映在整體耗時上。這些數據不足以確認完整轉錄或強制對齊有穩定加速。
+
+### 正確性與適用範圍
+
+- 兩次修改後，Release 單元測試、實機 `metal-inference` 和關閉 Metal、Accelerate、BLAS 的單元測試都通過。新增單元測試對照 `std::mt19937`，覆蓋狀態陣列的兩個分界、尾端重取、種子高位及多執行緒。另比對 64、65、321 幀的單執行緒與平行輸出。
+- 各版本對照第八輪單執行緒，逐位元檢查 959 組亂數與 768 組特徵。涵蓋 7 個種子、不同長度的尾端、靜音、脈衝與隨機音訊、開關 dither、FFT 長度 16、31、32、256、512、1024 及 1、2、6、16 個執行緒。另用 ASan 和 UBSan 編譯第八輪與最終版的特徵抽取程式，重跑相同比對，未回報錯誤。
+- `mtblock` 的 20 份長檔 JSON 和 `fftjobs` 的 132 份 JSON、31 份 NPY 都與第八輪逐位元相同。比較涵蓋 CPU、Metal、一般轉錄、兩種時間戳和強制對齊。官方樣本文字符合率維持 verbatim 27/28、clean 28/28。
+- 另比較 10 份離線 JSON 和 8 份串流 JSONL，涵蓋 F16、Q8_0、私有記憶體、beam 2 或 4、停用 flash attention 和 dither、長短檔重播、停用 VAD 和前綴。全部與第八輪逐位元相同。串流只檢查輸出，未測延遲。效能數字僅適用於本機的 Nano Q8_0。
