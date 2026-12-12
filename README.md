@@ -163,6 +163,8 @@ t2_stream_free(st);
 
 ## 效能
 
+macOS 的瓶頸分析、逐項 A/B 實測和重現方式見 [macOS 效能實驗紀錄](docs/macos-performance.md)。
+
 Apple M5 Max（128 GB），98.6 秒英文音訊（3 段），`transcribe2-bench`（暖機後 3 次平均），RTFx = 音訊秒數 / 處理秒數：
 
 | 模型 | Metal | CPU（6 執行緒 + Accelerate） |
