@@ -14,6 +14,9 @@
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
+#ifdef GGML_USE_METAL
+#include "ggml-metal.h"
+#endif
 #include "gguf.h"
 
 #include <algorithm>
@@ -530,6 +533,16 @@ bool t2_runtime_alloc(t2_runtime & rt, const t2_model & model, int n_seq_max) {
         rt.kv_type = GGML_TYPE_F32;
     }
 
+    // Metal's vector flash attention pads partial 32-row KV tiles on each
+    // invocation. Give it whole tiles and mask the unused rows instead.
+#ifdef GGML_USE_METAL
+    if (rt.fa_dec && rt.backend_gpu && ggml_backend_is_metal(rt.backend_gpu)) {
+        rt.kv_align = 32;
+    }
+#endif
+    const int audio_rows = GGML_PAD(rt.n_audio_ctx, rt.kv_align);
+    const int text_rows  = GGML_PAD(rt.n_text_ctx, rt.kv_align);
+
     const int n_layer = hp.n_dec_layer;
     ggml_init_params ip = { ggml_tensor_overhead() * (size_t) (4 * n_layer + 4), nullptr, true };
     rt.ctx_kv = ggml_init(ip);
@@ -538,11 +551,11 @@ bool t2_runtime_alloc(t2_runtime & rt, const t2_model & model, int n_seq_max) {
     const int n_self  = hp.dec_head_dim * hp.n_dec_head_kv;
     const int S       = rt.n_seq_max;
     for (int il = 0; il < n_layer; ++il) {
-        rt.cross_k.push_back(ggml_new_tensor_3d(rt.ctx_kv, rt.kv_type, n_cross, rt.n_audio_ctx, S));
-        rt.self_k.push_back(ggml_new_tensor_3d(rt.ctx_kv, rt.kv_type, n_self, rt.n_text_ctx, S));
+        rt.cross_k.push_back(ggml_new_tensor_3d(rt.ctx_kv, rt.kv_type, n_cross, audio_rows, S));
+        rt.self_k.push_back(ggml_new_tensor_3d(rt.ctx_kv, rt.kv_type, n_self, text_rows, S));
         if (rt.fa_dec) {
-            rt.cross_v.push_back(ggml_new_tensor_3d(rt.ctx_kv, rt.kv_type, n_cross, rt.n_audio_ctx, S));
-            rt.self_v.push_back(ggml_new_tensor_3d(rt.ctx_kv, rt.kv_type, n_self, rt.n_text_ctx, S));
+            rt.cross_v.push_back(ggml_new_tensor_3d(rt.ctx_kv, rt.kv_type, n_cross, audio_rows, S));
+            rt.self_v.push_back(ggml_new_tensor_3d(rt.ctx_kv, rt.kv_type, n_self, text_rows, S));
         } else {
             rt.cross_v.push_back(ggml_new_tensor_3d(rt.ctx_kv, rt.kv_type, rt.n_audio_ctx, n_cross, S));
             rt.self_v.push_back(ggml_new_tensor_3d(rt.ctx_kv, rt.kv_type, rt.n_text_ctx, n_self, S));
@@ -975,10 +988,10 @@ struct dec_graph {
     ggml_cgraph * gf         = nullptr;
     ggml_tensor * ids        = nullptr; // [n_tokens * n_seq]
     ggml_tensor * pos        = nullptr; // [n_tokens]
-    ggml_tensor * mask       = nullptr; // causal mask for the prompt [n_kv, n_tokens]
-    ggml_tensor * cross_mask = nullptr; // [T, n_tokens, 1, n_seq] when the chunks differ in length
+    ggml_tensor * mask       = nullptr; // causal and padding mask [n_kv, n_tokens]
+    ggml_tensor * cross_mask = nullptr; // mask past each chunk's end [T, n_tokens, 1, n_seq]
     ggml_tensor * logits     = nullptr; // [n_vocab, n_seq]
-    int           n_cross    = 0;       // encoder frames attended (max over the sequences)
+    int           n_cross    = 0;       // encoder frames attended, including padding
 };
 
 static void build_decoder(ggml_context * ctx, const t2_runtime & rt, const t2_model & model, int n_tokens, int n_past,
@@ -989,7 +1002,7 @@ static void build_decoder(ggml_context * ctx, const t2_runtime & rt, const t2_mo
     const int    Hkv   = hp.n_dec_head_kv;
     const float  eps   = hp.dec_eps;
     const float  scale = 1.0f / std::sqrt((float) hd);
-    const int    n_kv  = n_past + n_tokens;
+    const int    n_kv  = GGML_PAD(n_past + n_tokens, rt.kv_align);
     const bool   fa    = rt.fa_dec;
     const size_t es    = sizeof(float);
     const int    nt    = n_tokens * n_seq;
@@ -1000,6 +1013,7 @@ static void build_decoder(ggml_context * ctx, const t2_runtime & rt, const t2_mo
         T    = std::max(T, rt.n_enc[s]);
         same = same && rt.n_enc[s] == rt.n_enc[0];
     }
+    T = GGML_PAD(T, rt.kv_align);
     g.n_cross = T;
 
     g.gf = ggml_new_graph_custom(ctx, T2_MAX_NODES, false);
@@ -1010,12 +1024,12 @@ static void build_decoder(ggml_context * ctx, const t2_runtime & rt, const t2_mo
     g.pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, nt);
     ggml_set_name(g.pos, "dec_pos");
     ggml_set_input(g.pos);
-    if (n_tokens > 1) {
+    if (n_tokens > 1 || n_kv > n_past + n_tokens) {
         g.mask = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, n_kv, n_tokens);
         ggml_set_name(g.mask, "dec_mask");
         ggml_set_input(g.mask);
     }
-    if (!same) {
+    if (!same || T > rt.n_enc[0]) {
         g.cross_mask = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, T, n_tokens, 1, n_seq);
         ggml_set_name(g.cross_mask, "dec_cross_mask");
         ggml_set_input(g.cross_mask);
@@ -1140,7 +1154,7 @@ bool t2_decode(t2_runtime & rt, const t2_model & model, const int32_t * tokens, 
     const ggml_fp16_t zero = ggml_fp32_to_fp16(0.0f);
     const ggml_fp16_t ninf = ggml_fp32_to_fp16(-INFINITY);
     if (g.mask) {
-        const int n_kv = n_past + n_tokens;
+        const int n_kv = (int) g.mask->ne[0];
         std::vector<ggml_fp16_t> mask((size_t) n_kv * n_tokens);
         for (int i = 0; i < n_tokens; ++i) {
             for (int j = 0; j < n_kv; ++j) {

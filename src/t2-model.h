@@ -174,6 +174,7 @@ struct t2_runtime {
     std::vector<ggml_tensor *>  self_k, self_v;
     int                         n_audio_ctx = 0;  // capacity in encoder frames
     int                         n_text_ctx  = 0;  // capacity in decoder positions
+    int                         kv_align    = 1;  // physical cache rows per attention tile
     int                         n_seq_max   = 1;  // decoder batch capacity
     std::vector<int>            n_enc;            // encoder frames of the chunk in each slot
 
