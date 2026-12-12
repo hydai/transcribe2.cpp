@@ -21,6 +21,9 @@
 #ifdef T2_USE_ACCELERATE
 #include <Accelerate/Accelerate.h>
 #include <dispatch/dispatch.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 #endif
 
 #if defined(_WIN32)
@@ -38,6 +41,39 @@
 static uint16_t rd_u16(const uint8_t * p) {
     return (uint16_t) (p[0] | (p[1] << 8));
 }
+
+static int32_t rd_s24(const uint8_t * p) {
+    return (int32_t) ((uint32_t) p[0] << 8 | (uint32_t) p[1] << 16 | (uint32_t) p[2] << 24) >> 8;
+}
+
+#if defined(T2_USE_ACCELERATE) && defined(__aarch64__)
+template<int channels>
+static void unpack_pcm24(const uint8_t * data, size_t frames, float * dst) {
+    constexpr size_t step = 8 / channels;
+    size_t i = 0;
+    for (; i + step <= frames; i += step) {
+        // Deinterleave the three bytes of eight samples. Zip their halves
+        // into signed, left-aligned 32-bit lanes without reading past data.
+        const uint8x8x3_t bytes = vld3_u8(data + 3 * channels * i);
+        const uint16x8_t lo = vshll_n_u8(bytes.val[0], 8);
+        const uint16x8_t hi = vorrq_u16(vmovl_u8(bytes.val[1]), vshll_n_u8(bytes.val[2], 8));
+        const int32x4_t a = vreinterpretq_s32_u16(vzip1q_u16(lo, hi));
+        const int32x4_t b = vreinterpretq_s32_u16(vzip2q_u16(lo, hi));
+        if constexpr (channels == 1) {
+            vst1q_f32(dst + i, vcvtq_n_f32_s32(a, 31));
+            vst1q_f32(dst + i + 4, vcvtq_n_f32_s32(b, 31));
+        } else {
+            // Scale by an extra half before pairing L/R. The sum of two
+            // signed 24-bit values is exactly representable in float.
+            vst1q_f32(dst + i, vpaddq_f32(vcvtq_n_f32_s32(a, 32), vcvtq_n_f32_s32(b, 32)));
+        }
+    }
+    for (; i < frames; ++i) {
+        const uint8_t * p = data + 3 * channels * i;
+        dst[i] = channels == 1 ? rd_s24(p) / 8388608.0f : (rd_s24(p) + rd_s24(p + 3)) / 16777216.0f;
+    }
+}
+#endif
 
 static uint32_t rd_u32(const uint8_t * p) {
     return (uint32_t) p[0] | ((uint32_t) p[1] << 8) | ((uint32_t) p[2] << 16) | ((uint32_t) p[3] << 24);
@@ -136,6 +172,16 @@ bool t2_read_wav(const std::string & path, std::vector<float> & mono, int & samp
         }
         return true;
     }
+#if defined(T2_USE_ACCELERATE) && defined(__aarch64__)
+    if (is_pcm && bits == 24 && channels == 1 && frame == 3) {
+        unpack_pcm24<1>(data, n_frames, mono.data());
+        return true;
+    }
+    if (is_pcm && bits == 24 && channels == 2 && frame == 6) {
+        unpack_pcm24<2>(data, n_frames, mono.data());
+        return true;
+    }
+#endif
     for (size_t i = 0; i < n_frames; ++i) {
         double acc = 0.0;
         for (size_t c = 0; c < channels; ++c) {
@@ -156,8 +202,7 @@ bool t2_read_wav(const std::string & path, std::vector<float> & mono, int & samp
             } else if (bits == 16) {
                 v = (int16_t) rd_u16(p) / 32768.0;
             } else if (bits == 24) {
-                int32_t x = (int32_t) ((uint32_t) p[0] << 8 | (uint32_t) p[1] << 16 | (uint32_t) p[2] << 24) >> 8;
-                v = x / 8388608.0;
+                v = rd_s24(p) / 8388608.0;
             } else {
                 v = (int32_t) rd_u32(p) / 2147483648.0;
             }

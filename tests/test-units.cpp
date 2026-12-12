@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <iterator>
 #include <random>
 #include <string>
 #include <vector>
@@ -329,6 +330,28 @@ static void test_split_audio() {
     CHECK(!chunked && one.size() == 1);
 }
 
+static void check_wav(const uint8_t * wav, size_t size, const std::vector<float> & expected) {
+    const char * path = "test-units-pcm.wav";
+    FILE * f = fopen(path, "wbx");
+    CHECK(f != nullptr);
+    if (!f) return;
+    CHECK(fwrite(wav, 1, size, f) == size);
+    CHECK(fclose(f) == 0);
+    std::vector<float> mono;
+    std::string err;
+    int sr = 0;
+    const bool ok = t2_read_wav(path, mono, sr, err);
+    CHECK(std::remove(path) == 0);
+    CHECK(ok == !expected.empty());
+    if (ok) CHECK(sr == 16000 && mono == expected);
+}
+
+static void write_u32(uint8_t * dst, uint32_t x) {
+    for (int k = 0; k < 4; ++k) {
+        dst[k] = (uint8_t) (x >> (8 * k));
+    }
+}
+
 static void test_wav_pcm16() {
     // Same 12 data bytes interpreted as mono, stereo or padded mono.
     uint8_t wav[] = {
@@ -341,25 +364,44 @@ static void test_wav_pcm16() {
         wav[22] = (uint8_t) channels;
         wav[29] = (uint8_t) (16000 * frame >> 8);
         wav[32] = (uint8_t) frame;
-        const char * path = "test-units-pcm16.wav";
-        FILE * f = fopen(path, "wbx");
-        CHECK(f != nullptr);
-        if (!f) return;
-        CHECK(fwrite(wav, 1, sizeof(wav), f) == sizeof(wav));
-        CHECK(fclose(f) == 0);
-        std::vector<float> mono;
-        int sr = 0;
-        std::string err;
-        const bool ok = t2_read_wav(path, mono, sr, err);
-        CHECK(std::remove(path) == 0);
-        CHECK(ok == !expected.empty());
-        if (ok) CHECK(sr == 16000 && mono == expected);
+        check_wav(wav, sizeof(wav), expected);
     };
     const float hi = 32767.0f / 32768.0f;
     check(1, 2, { -1, hi, -1, -1, hi, hi });
     check(2, 4, { -1.0f / 65536.0f, -1, hi });
     check(1, 4, { -1, -1, hi });
     check(2, 2, {}); // too few bytes per frame
+}
+
+static void test_wav_pcm24() {
+    // A two-byte JUNK payload moves the first sample off a four-byte boundary.
+    const int32_t values[] = { -8388608, 8388607, 1, -1, 8388607, 8388607, -8388608, -8388608, 0, 256, -257 };
+    for (int channels : { 1, 2, 3 }) {
+        for (int frames : { 1, 3, 4, 5, 7, 8, 9, 15, 16, 17 }) {
+            const int stride = 3 * channels;
+            std::vector<uint8_t> wav = {
+                'R','I','F','F', 0,0,0,0, 'W','A','V','E', 'f','m','t',' ', 16,0,0,0,
+                1,0, (uint8_t) channels,0, 0x80,0x3e,0,0, 0,0,0,0, (uint8_t) stride,0, 24,0,
+                'J','U','N','K', 2,0,0,0, 0,0, 'd','a','t','a', (uint8_t) (stride * frames),0,0,0
+            };
+            std::vector<float> expected;
+            for (int i = 0; i < frames; ++i) {
+                double sum = 0.0;
+                for (int c = 0; c < channels; ++c) {
+                    const int32_t x = values[(i * channels + c) % std::size(values)];
+                    sum += x / 8388608.0;
+                    for (int k = 0; k < 3; ++k) {
+                        wav.push_back((uint8_t) ((uint32_t) x >> (8 * k)));
+                    }
+                }
+                expected.push_back((float) (sum / channels));
+            }
+            if (wav.size() % 2) wav.push_back(0);
+            write_u32(wav.data() + 4, (uint32_t) wav.size() - 8);
+            write_u32(wav.data() + 28, 16000 * stride);
+            check_wav(wav.data(), wav.size(), expected);
+        }
+    }
 }
 
 static void test_resample() {
@@ -455,6 +497,7 @@ int main() {
     test_ctc_word_times();
     test_split_audio();
     test_wav_pcm16();
+    test_wav_pcm24();
     test_resample();
     test_word_boundaries();
     if (g_failures) {
