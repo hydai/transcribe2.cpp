@@ -3,12 +3,13 @@
 // Compare Metal inference with sequential feature preparation and a fresh graph per token.
 #include "t2-context.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <memory>
 #include <vector>
 
-static bool run(t2_context & ctx, bool reuse, std::vector<std::vector<float>> & reference) {
+static bool run(t2_context & ctx, bool reuse, std::vector<std::vector<float>> & reference, bool lookahead = false) {
     auto & rt = ctx.rt;
     auto & model = ctx.model;
 
@@ -48,6 +49,7 @@ static bool run(t2_context & ctx, bool reuse, std::vector<std::vector<float>> & 
     // inside tiles, including the longest encoder sequence at position 40.
     t2_decoder_graph step;
     std::vector<float> logits;
+    int hits = 0;
     for (int past = 0; past < 67; ) {
         const int n = past == 0 ? 6 : 1;
         const int batch = past < 17 ? 3 : past < 40 ? 2 : 1;
@@ -55,8 +57,28 @@ static bool run(t2_context & ctx, bool reuse, std::vector<std::vector<float>> & 
         for (int i = 0; i < n * batch; ++i) {
             ids[i] = (123 + i * 17 + past * 29) % model.hp.n_vocab;
         }
-        if (!t2_decode(rt, model, ids.data(), n, past, batch, logits, reuse && past ? &step : nullptr)) {
+        if (past > 6) {
+            for (int i = 0; i < batch; ++i) {
+                const float * row = reference[past - 1].data() + i * model.hp.n_vocab;
+                ids[i] = t2_greedy_token(row, model.hp.n_vocab);
+            }
+            // Force incorrect predictions, then check the overwritten KV
+            // entries on all following calls. Slot 2 drops at position 17.
+            if (past == 9 || past == 12) {
+                ids[0] = (ids[0] + 1) % model.hp.n_vocab;
+            }
+        }
+        const bool hit = step.next_pos == past && step.predicted == ids;
+        if (!t2_decode(rt, model, ids.data(), n, past, batch, logits, reuse && past ? &step : nullptr, lookahead)) {
             return false;
+        }
+        if (lookahead && past) {
+            const bool expect_next = !hit && (past + 1) % rt.kv_align != 0;
+            if (step.next_pos != (expect_next ? past + 1 : -1)) {
+                fprintf(stderr, "Unexpected lookahead state at %d\n", past);
+                return false;
+            }
+            hits += hit;
         }
         if (reuse && past && !step.gf) {
             fprintf(stderr, "Metal did not retain the step graph\n");
@@ -77,6 +99,34 @@ static bool run(t2_context & ctx, bool reuse, std::vector<std::vector<float>> & 
             }
         }
         past += n;
+    }
+    return !lookahead || hits > 0;
+}
+
+static bool test_greedy_limits(t2_context & ctx) {
+    // Reuse the three encoded chunks from run(). A skipped middle slot
+    // must neither emit text nor change the other two continuations.
+    std::vector<int32_t> prompt;
+    std::string language;
+    if (!t2_build_prompt(&ctx, "en", T2_MODE_VERBATIM, prompt, language)) {
+        return false;
+    }
+    std::vector<std::vector<int32_t>> full, limited;
+    if (t2_greedy_decode(&ctx, prompt, (int) prompt.size() + 6, 3, { false, false, false }, full) != 0) {
+        return false;
+    }
+    for (int n : { 1, 2, 3, 4, 5 }) {
+        if (t2_greedy_decode(&ctx, prompt, (int) prompt.size() + n, 3, { false, true, false }, limited) != 0 ||
+            !limited[1].empty()) {
+            return false;
+        }
+        for (int i : { 0, 2 }) {
+            const size_t count = std::min((size_t) n, full[i].size());
+            if (limited[i].size() != count || !std::equal(limited[i].begin(), limited[i].end(), full[i].begin())) {
+                fprintf(stderr, "Unexpected continuation for slot %d at limit %d\n", i, n);
+                return false;
+            }
+        }
     }
     return true;
 }
@@ -187,5 +237,9 @@ int main(int argc, char ** argv) {
     }
     // Stale rows from the reference run could conceal a missed indexed write.
     ggml_backend_buffer_clear(ctx->rt.buf_kv, 0);
-    return run(*ctx, true, reference) && test_alignment_progress(*ctx) ? 0 : 1;
+    if (!run(*ctx, true, reference)) {
+        return 1;
+    }
+    ggml_backend_buffer_clear(ctx->rt.buf_kv, 0);
+    return run(*ctx, true, reference, true) && test_greedy_limits(*ctx) && test_alignment_progress(*ctx) ? 0 : 1;
 }

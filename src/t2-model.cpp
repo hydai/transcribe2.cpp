@@ -1150,7 +1150,8 @@ bool t2_encode(t2_runtime & rt, const t2_model & model, const float * mel, int n
 // ===========================================================================
 
 static void build_decoder(ggml_context * ctx, const t2_runtime & rt, const t2_model & model, int n_tokens, int n_past,
-                          int n_seq, bool indexed, t2_decoder_graph & g) {
+                          int n_seq, bool indexed, ggml_cgraph * gf, t2_decoder_step & g,
+                          const t2_decoder_step * prev = nullptr) {
     const auto & hp    = model.hp;
     const int    hd    = hp.dec_head_dim;
     const int    H     = hp.n_dec_head;
@@ -1171,11 +1172,17 @@ static void build_decoder(ggml_context * ctx, const t2_runtime & rt, const t2_mo
     T = GGML_PAD(T, rt.kv_align);
     g.n_cross = T;
 
-    g.gf = ggml_new_graph_custom(ctx, T2_MAX_NODES, false);
-
-    g.ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, nt);
-    ggml_set_name(g.ids, "dec_ids");
-    ggml_set_input(g.ids);
+    if (prev) {
+        // Metal argmax can choose a different tied token, or -1 for an
+        // all-invalid row. Bound the provisional index before embedding it.
+        ggml_tensor * idx = ggml_cast(ctx, ggml_argmax(ctx, prev->logits), GGML_TYPE_F32);
+        g.ids = ggml_cast(ctx, ggml_clamp(ctx, idx, 0, hp.n_vocab - 1), GGML_TYPE_I32);
+        ggml_set_output(g.ids);
+    } else {
+        g.ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, nt);
+        ggml_set_name(g.ids, "dec_ids");
+        ggml_set_input(g.ids);
+    }
     g.pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, nt);
     ggml_set_name(g.pos, "dec_pos");
     ggml_set_input(g.pos);
@@ -1187,7 +1194,9 @@ static void build_decoder(ggml_context * ctx, const t2_runtime & rt, const t2_mo
         ggml_set_name(g.mask, "dec_mask");
         ggml_set_input(g.mask);
     }
-    if (!same || T > rt.n_enc[0]) {
+    if (prev) {
+        g.cross_mask = prev->cross_mask;
+    } else if (!same || T > rt.n_enc[0]) {
         g.cross_mask = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, T, n_tokens, 1, n_seq);
         ggml_set_name(g.cross_mask, "dec_cross_mask");
         ggml_set_input(g.cross_mask);
@@ -1218,7 +1227,7 @@ static void build_decoder(ggml_context * ctx, const t2_runtime & rt, const t2_mo
             auto write_cache = [&](ggml_tensor * cache, ggml_tensor * src) {
                 ggml_tensor * dst = ggml_view_3d(ctx, cache, hd * Hkv, indexed ? n_kv : n_tokens, n_seq,
                                                  cache->nb[1], cache->nb[2], indexed ? 0 : (size_t) n_past * cache->nb[1]);
-                ggml_build_forward_expand(g.gf, indexed ? ggml_set_rows(ctx, dst, src, rows) : ggml_cpy(ctx, src, dst));
+                ggml_build_forward_expand(gf, indexed ? ggml_set_rows(ctx, dst, src, rows) : ggml_cpy(ctx, src, dst));
             };
             write_cache(kc, ggml_reshape_3d(ctx, k, hd * Hkv, n_tokens, n_seq));
             if (fa) {
@@ -1226,7 +1235,7 @@ static void build_decoder(ggml_context * ctx, const t2_runtime & rt, const t2_mo
             } else {
                 ggml_tensor * v_dst = ggml_view_3d(ctx, vc, n_tokens, hd * Hkv, n_seq, vc->nb[1], vc->nb[2],
                                                    (size_t) n_past * ggml_element_size(vc));
-                ggml_build_forward_expand(g.gf, ggml_cpy(ctx, ggml_permute(ctx, v, 1, 0, 2, 3), v_dst));
+                ggml_build_forward_expand(gf, ggml_cpy(ctx, ggml_permute(ctx, v, 1, 0, 2, 3), v_dst));
             }
 
             ggml_tensor * K = ggml_view_4d(ctx, kc, hd, n_kv, Hkv, n_seq, kc->nb[1], (size_t) hd * ggml_element_size(kc),
@@ -1274,37 +1283,11 @@ static void build_decoder(ggml_context * ctx, const t2_runtime & rt, const t2_mo
     g.logits = ggml_mul_mat(ctx, model.tok_embd, x); // tied output projection, [n_vocab, n_seq]
     ggml_set_name(g.logits, "logits");
     ggml_set_output(g.logits);
-    ggml_build_forward_expand(g.gf, g.logits);
+    ggml_build_forward_expand(gf, g.logits);
 }
 
-bool t2_decode(t2_runtime & rt, const t2_model & model, const int32_t * tokens, int n_tokens, int n_past, int n_seq,
-               std::vector<float> & logits, t2_decoder_graph * step) {
-    const int64_t t_start = t2_time_us();
-    if (n_past + n_tokens > rt.n_text_ctx) {
-        T2_LOG_ERROR("%s: decoder context full (%d + %d > %d)\n", __func__, n_past, n_tokens, rt.n_text_ctx);
-        return false;
-    }
-    if (n_seq < 1 || n_seq > rt.n_seq_max) {
-        T2_LOG_ERROR("%s: %d sequences, capacity %d\n", __func__, n_seq, rt.n_seq_max);
-        return false;
-    }
-
-    // Only Metal flash attention has fixed-size KV tiles. Encoder lengths
-    // stay fixed within the greedy loop, but trailing sequences can finish.
-    const bool indexed = step && n_tokens == 1 && rt.kv_align > 1;
-    t2_decoder_graph local;
-    auto & g = indexed ? *step : local;
-    if (!g.gf || g.ids->ne[0] != n_seq || !g.mask || g.mask->ne[0] != GGML_PAD(n_past + n_tokens, rt.kv_align)) {
-        ggml_backend_sched_reset(rt.sched);
-        g = {};
-        g.ctx.reset(ggml_init({ rt.graph_meta.size(), rt.graph_meta.data(), true }));
-        build_decoder(g.ctx.get(), rt, model, n_tokens, n_past, n_seq, indexed, g);
-        if (!ggml_backend_sched_alloc_graph(rt.sched, g.gf)) {
-            T2_LOG_ERROR("%s: failed to allocate the decoder graph\n", __func__);
-            return false;
-        }
-    }
-    ggml_backend_tensor_set(g.ids, tokens, 0, ggml_nbytes(g.ids));
+static void set_decoder_inputs(const t2_runtime & rt, const t2_decoder_step & g, int n_tokens, int n_past,
+                               int n_seq, bool set_cross) {
     {
         std::vector<int32_t> pos((size_t) n_tokens * n_seq);
         for (int s = 0; s < n_seq; ++s) {
@@ -1326,7 +1309,7 @@ bool t2_decode(t2_runtime & rt, const t2_model & model, const int32_t * tokens, 
         }
         ggml_backend_tensor_set(g.mask, mask.data(), 0, ggml_nbytes(g.mask));
     }
-    if (g.cross_mask) {
+    if (g.cross_mask && set_cross) {
         const int T = g.n_cross;
         std::vector<ggml_fp16_t> mask((size_t) T * n_tokens * n_seq);
         for (int s = 0; s < n_seq; ++s) {
@@ -1338,12 +1321,64 @@ bool t2_decode(t2_runtime & rt, const t2_model & model, const int32_t * tokens, 
         }
         ggml_backend_tensor_set(g.cross_mask, mask.data(), 0, ggml_nbytes(g.cross_mask));
     }
-    if (ggml_backend_sched_graph_compute(rt.sched, g.gf) != GGML_STATUS_SUCCESS) {
-        T2_LOG_ERROR("%s: decoder graph compute failed\n", __func__);
+}
+
+bool t2_decode(t2_runtime & rt, const t2_model & model, const int32_t * tokens, int n_tokens, int n_past, int n_seq,
+               std::vector<float> & logits, t2_decoder_graph * step, bool lookahead) {
+    const int64_t t_start = t2_time_us();
+    if (n_past + n_tokens > rt.n_text_ctx) {
+        T2_LOG_ERROR("%s: decoder context full (%d + %d > %d)\n", __func__, n_past, n_tokens, rt.n_text_ctx);
         return false;
     }
+    if (n_seq < 1 || n_seq > rt.n_seq_max) {
+        T2_LOG_ERROR("%s: %d sequences, capacity %d\n", __func__, n_seq, rt.n_seq_max);
+        return false;
+    }
+
+    const bool indexed = step && n_tokens == 1 && rt.kv_align > 1;
+    t2_decoder_graph local;
+    auto & g = indexed ? *step : local;
+    // Only consume the second result if the CPU chose every predicted
+    // token. Otherwise re-run this position, overwriting the speculative KV.
+    const bool hit = g.next_pos == n_past && (int) g.predicted.size() == n_seq &&
+                     std::equal(g.predicted.begin(), g.predicted.end(), tokens);
+    g.next_pos = -1;
+    if (!hit) {
+        const int n_kv = GGML_PAD(n_past + n_tokens, rt.kv_align);
+        const bool pair = indexed && lookahead && n_past + 1 < n_kv && n_past + 1 < rt.n_text_ctx &&
+                          model.hp.n_vocab <= (1 << 24);
+        if (!g.gf || g.first.ids->ne[0] != n_seq || !g.first.mask || g.first.mask->ne[0] != n_kv ||
+            (g.second.ids != nullptr) != pair) {
+            ggml_backend_sched_reset(rt.sched);
+            g = {};
+            g.ctx.reset(ggml_init({ rt.graph_meta.size(), rt.graph_meta.data(), true }));
+            g.gf = ggml_new_graph_custom(g.ctx.get(), T2_MAX_NODES, false);
+            build_decoder(g.ctx.get(), rt, model, n_tokens, n_past, n_seq, indexed, g.gf, g.first);
+            if (pair) {
+                build_decoder(g.ctx.get(), rt, model, 1, n_past + 1, n_seq, true, g.gf, g.second, &g.first);
+            }
+            if (!ggml_backend_sched_alloc_graph(rt.sched, g.gf)) {
+                T2_LOG_ERROR("%s: failed to allocate the decoder graph\n", __func__);
+                return false;
+            }
+        }
+        ggml_backend_tensor_set(g.first.ids, tokens, 0, ggml_nbytes(g.first.ids));
+        set_decoder_inputs(rt, g.first, n_tokens, n_past, n_seq, true);
+        if (pair) {
+            set_decoder_inputs(rt, g.second, 1, n_past + 1, n_seq, false);
+        }
+        if (ggml_backend_sched_graph_compute(rt.sched, g.gf) != GGML_STATUS_SUCCESS) {
+            T2_LOG_ERROR("%s: decoder graph compute failed\n", __func__);
+            return false;
+        }
+        if (pair) {
+            g.predicted.resize(n_seq);
+            ggml_backend_tensor_get(g.second.ids, g.predicted.data(), 0, ggml_nbytes(g.second.ids));
+            g.next_pos = n_past + 1;
+        }
+    }
     logits.resize((size_t) model.hp.n_vocab * n_seq);
-    ggml_backend_tensor_get(g.logits, logits.data(), 0, logits.size() * sizeof(float));
+    ggml_backend_tensor_get(hit ? g.second.logits : g.first.logits, logits.data(), 0, logits.size() * sizeof(float));
 
     rt.t_decode_us += t2_time_us() - t_start;
     rt.n_decode++;

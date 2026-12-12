@@ -194,7 +194,13 @@ int t2_greedy_decode(t2_context * ctx, const std::vector<int32_t> & prompt, int 
             dump_logits.insert(dump_logits.end(), logits.begin(), logits.begin() + n_vocab);
             t2_dump("dec_logits_gen", dump_logits.data(), { (int64_t) (dump_logits.size() / n_vocab), n_vocab });
         }
-        input.assign(n_active_seq, ctx->vocab.eos_id);
+        // An already finished slot will never contribute another token.
+        // Keep its predicted input so it cannot invalidate the other slots.
+        if (step.next_pos == n_past && (int) step.predicted.size() == n_active_seq) {
+            input = step.predicted;
+        } else {
+            input.assign(n_active_seq, ctx->vocab.eos_id);
+        }
         for (int s = 0; s < n_active_seq; ++s) {
             if (done[s]) {
                 continue;
@@ -217,7 +223,7 @@ int t2_greedy_decode(t2_context * ctx, const std::vector<int32_t> & prompt, int 
         if (n_active_seq == 0) {
             break;
         }
-        if (!t2_decode(rt, model, input.data(), 1, n_past, n_active_seq, logits, &step)) {
+        if (!t2_decode(rt, model, input.data(), 1, n_past, n_active_seq, logits, &step, n_past + 2 < max_length)) {
             return -1;
         }
         ++n_past;

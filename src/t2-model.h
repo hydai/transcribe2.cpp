@@ -227,11 +227,7 @@ bool t2_encode(t2_runtime & rt, const t2_model & model, const float * mel, int n
 
 bool t2_project_ctc(t2_runtime & rt, const t2_model & model, t2_encoder_out & out, const std::vector<int32_t> & ids);
 
-// The scheduler and graph_meta are shared. Keep a step graph only for consecutive
-// single-token calls in one greedy loop, with no encoder or KV reorder in between.
-struct t2_decoder_graph {
-    std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx{ nullptr, ggml_free };
-    ggml_cgraph * gf         = nullptr;
+struct t2_decoder_step {
     ggml_tensor * ids        = nullptr; // [n_tokens * n_seq]
     ggml_tensor * pos        = nullptr; // [n_tokens * n_seq]
     ggml_tensor * mask       = nullptr; // causal and padding mask [n_kv, n_tokens]
@@ -240,11 +236,23 @@ struct t2_decoder_graph {
     int           n_cross    = 0;       // encoder frames attended, including padding
 };
 
+// The scheduler and graph_meta are shared. Keep a step graph only for consecutive
+// single-token calls in one greedy loop, with no encoder or KV reorder in between.
+struct t2_decoder_graph {
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx{ nullptr, ggml_free };
+    ggml_cgraph *        gf = nullptr;
+    t2_decoder_step      first, second;
+    std::vector<int32_t> predicted; // token IDs used to compute second.logits
+    int                  next_pos = -1; // position of the pending result, or -1
+};
+
 // Run the decoder on `n_seq` sequences (slots 0 .. n_seq-1) of `n_tokens` tokens each ([n_seq][n_tokens]),
 // at positions [n_past, n_past + n_tokens); returns the logits of the last token of each sequence
-// ([n_seq][n_vocab]).
+// ([n_seq][n_vocab]). With lookahead, Metal can also compute the next position.
+// The next call still supplies its actual tokens, even when it requests no further
+// lookahead. A mismatch discards the pending result and rewrites that KV row.
 bool t2_decode(t2_runtime & rt, const t2_model & model, const int32_t * tokens, int n_tokens, int n_past, int n_seq,
-               std::vector<float> & logits, t2_decoder_graph * step = nullptr);
+               std::vector<float> & logits, t2_decoder_graph * step = nullptr, bool lookahead = false);
 
 // Beam search: slot i of the self-attention caches takes the first n_past positions of slot src[i]
 // (i < n_seq).
