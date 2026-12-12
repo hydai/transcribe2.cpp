@@ -23,6 +23,10 @@
 #include <random>
 #include <thread>
 
+#ifdef T2_USE_ACCELERATE
+#include <Accelerate/Accelerate.h>
+#endif
+
 // NOTE: this file must not be compiled with -ffast-math: the dither has to reproduce
 // PyTorch's float32 arithmetic exactly.
 
@@ -82,12 +86,31 @@ struct fft_plan {
     int n = 0;
     std::vector<int> rev;
     std::vector<std::complex<double>> tw; // exp(-2*pi*i*k/n), k < n/2
+#ifdef T2_USE_ACCELERATE
+    FFTSetupD setup = nullptr;
+    vDSP_Length log2n = 0;
+    std::vector<double> packed;
+
+    ~fft_plan() { vDSP_destroy_fftsetupD(setup); }
+    fft_plan(const fft_plan &) = delete;
+    fft_plan & operator=(const fft_plan &) = delete;
+#endif
 
     explicit fft_plan(int n_) : n(n_) {
         int bits = 0;
         while ((1 << bits) < n) {
             ++bits;
         }
+#ifdef T2_USE_ACCELERATE
+        if (n >= 4) {
+            log2n = bits;
+            packed.resize(n);
+            setup = vDSP_create_fftsetupD(log2n, kFFTRadix2);
+            if (setup) {
+                return;
+            }
+        }
+#endif
         rev.resize(n);
         for (int i = 0; i < n; ++i) {
             int r = 0;
@@ -103,7 +126,25 @@ struct fft_plan {
         }
     }
 
-    void run(std::complex<double> * x) const {
+    // Real input, only bins 0 through n/2 are consumed.
+    void run_real(std::complex<double> * x) {
+#ifdef T2_USE_ACCELERATE
+        if (setup) {
+            DSPDoubleSplitComplex z = { packed.data(), packed.data() + n / 2 };
+            for (int k = 0; k < n / 2; ++k) {
+                z.realp[k] = x[2 * k].real();
+                z.imagp[k] = x[2 * k + 1].real();
+            }
+            vDSP_fft_zripD(setup, &z, 1, log2n, kFFTDirection_Forward);
+            // vDSP doubles the forward real FFT and packs Nyquist alongside DC.
+            x[0]     = { 0.5 * z.realp[0], 0.0 };
+            x[n / 2] = { 0.5 * z.imagp[0], 0.0 };
+            for (int k = 1; k < n / 2; ++k) {
+                x[k] = { 0.5 * z.realp[k], 0.5 * z.imagp[k] };
+            }
+            return;
+        }
+#endif
         for (int i = 0; i < n; ++i) {
             if (i < rev[i]) {
                 std::swap(x[i], x[rev[i]]);
@@ -199,7 +240,7 @@ int t2_compute_features(const t2_mel_config & cfg, const float * mel_filters, co
                 buf[k] = { v * win[k], 0.0 };
             }
             if (is_pow2(n_fft)) {
-                plan.run(buf.data());
+                plan.run_real(buf.data());
             } else {
                 std::vector<std::complex<double>> tmp(n_freq);
                 for (int m = 0; m < n_freq; ++m) {
