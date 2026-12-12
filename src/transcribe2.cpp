@@ -511,23 +511,35 @@ static int run(t2_context * ctx, const t2_full_params & params, const float * sa
     for (int g0 = 0; g0 < n_chunks && !aborted; g0 += n_batch) {
         const int n_group = std::min(n_batch, n_chunks - g0);
         std::vector<t2_encoder_out> enc(n_group);
-        std::vector<int>            n_frames(n_group, 0);
+        std::vector<int>            n_frames(n_group, -1); // -1: pending, 0: too short
 
-        // encode every chunk of the group into its decoder slot
-        for (int b = 0; b < n_group; ++b) {
+        auto prepare_mel = [&](int b) {
             const auto & ch = chunks[g0 + b];
             const int64_t t_mel = t2_time_us();
             n_frames[b] = t2_compute_features(hp.mel, model.mel_filters.data(), model.window.data(),
                                               samples + ch.start, ch.end - ch.start, params.dither, n_threads, feats);
             ctx->t_mel_us += t2_time_us() - t_mel;
+        };
+
+        // Encode in order. The previous encoder may have already prepared
+        // this chunk in the same feature buffer while the GPU was busy.
+        for (int b = 0; b < n_group; ++b) {
+            if (n_frames[b] < 0) {
+                prepare_mel(b);
+            }
             if (n_frames[b] == 0) {
                 for (int s = 0; !forced && s < n_beams; ++s) {
                     ctx->rt.n_enc[b * n_beams + s] = 0;
                 }
                 continue;
             }
+            auto prepare_next = [&]() {
+                if (b + 1 < n_group) {
+                    prepare_mel(b + 1);
+                }
+            };
             if (!t2_encode(ctx->rt, model, feats.data(), n_frames[b], align_out, forced ? -1 : b * n_beams, n_beams,
-                           enc[b])) {
+                           enc[b], prepare_next)) {
                 return -3;
             }
             if (forced) {

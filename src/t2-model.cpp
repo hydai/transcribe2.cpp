@@ -909,7 +909,7 @@ static std::vector<float> tensor_to_vec(ggml_tensor * t) {
 }
 
 bool t2_encode(t2_runtime & rt, const t2_model & model, const float * mel, int n_frames, int align_outputs, int slot,
-               int n_slots, t2_encoder_out & out) {
+               int n_slots, t2_encoder_out & out, const std::function<void()> & prepare_next) {
     const int64_t t_start = t2_time_us();
     const bool    dump    = t2_dump_dir() != nullptr;
     n_slots = std::max(1, n_slots);
@@ -941,7 +941,16 @@ bool t2_encode(t2_runtime & rt, const t2_model & model, const float * mel, int n
         }
         ggml_backend_tensor_set(g.pos, pos.data(), 0, ggml_nbytes(g.pos));
     }
-    if (ggml_backend_sched_graph_compute(rt.sched, g.gf) != GGML_STATUS_SUCCESS) {
+    const auto status = ggml_backend_sched_graph_compute_async(rt.sched, g.gf);
+#ifdef GGML_USE_METAL
+    // The input tensor owns a copy. Only debug dumps still need the original
+    // features. Use Metal's execution window before waiting for the outputs.
+    if (status == GGML_STATUS_SUCCESS && prepare_next && !dump && rt.backend_gpu && ggml_backend_is_metal(rt.backend_gpu)) {
+        prepare_next();
+    }
+#endif
+    ggml_backend_sched_synchronize(rt.sched);
+    if (status != GGML_STATUS_SUCCESS) {
         T2_LOG_ERROR("%s: encoder graph compute failed\n", __func__);
         ggml_free(ctx);
         return false;

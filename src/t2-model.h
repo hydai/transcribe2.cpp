@@ -17,6 +17,7 @@
 #include "ggml.h"
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <string>
 #include <vector>
@@ -212,8 +213,10 @@ enum t2_align_outputs {
 
 // Run the encoder on [n_frames][n_mels] features: fills the cross-attention K/V of the decoder slots
 // [slot, slot + n_slots) (unless slot < 0) and, optionally, the alignment head logits.
+// Metal may call prepare_next on this thread after copying mel and submitting the graph.
+// It may reuse the input storage, but must not touch the scheduler.
 bool t2_encode(t2_runtime & rt, const t2_model & model, const float * mel, int n_frames, int align_outputs,
-               int slot, int n_slots, t2_encoder_out & out);
+               int slot, int n_slots, t2_encoder_out & out, const std::function<void()> & prepare_next = {});
 
 // Run the decoder on `n_seq` sequences (slots 0 .. n_seq-1) of `n_tokens` tokens each ([n_seq][n_tokens]),
 // at positions [n_past, n_past + n_tokens); returns the logits of the last token of each sequence
