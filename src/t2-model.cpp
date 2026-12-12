@@ -34,6 +34,14 @@ static constexpr int T2_MAX_NODES = 16384;
 // backends
 // ===========================================================================
 
+static bool uses_metal(const t2_runtime & rt) {
+#ifdef GGML_USE_METAL
+    return rt.backend_gpu && ggml_backend_is_metal(rt.backend_gpu);
+#else
+    return false;
+#endif
+}
+
 bool t2_backend_init(t2_runtime & rt, const t2_context_params & params) {
     t2_install_ggml_log();
     ggml_backend_load_all(); // no-op unless backends are built as dynamic libraries
@@ -535,11 +543,9 @@ bool t2_runtime_alloc(t2_runtime & rt, const t2_model & model, int n_seq_max) {
 
     // Metal's vector flash attention pads partial 32-row KV tiles on each
     // invocation. Give it whole tiles and mask the unused rows instead.
-#ifdef GGML_USE_METAL
-    if (rt.fa_dec && rt.backend_gpu && ggml_backend_is_metal(rt.backend_gpu)) {
+    if (rt.fa_dec && uses_metal(rt)) {
         rt.kv_align = 32;
     }
-#endif
     const int audio_rows = GGML_PAD(rt.n_audio_ctx, rt.kv_align);
     const int text_rows  = GGML_PAD(rt.n_text_ctx, rt.kv_align);
 
@@ -755,6 +761,7 @@ static bool build_encoder(ggml_context * ctx, const t2_runtime & rt, const t2_mo
     const float scale = 1.0f / std::sqrt((float) hd);
     const int   Kc    = hp.conv_kernel;
     const size_t es   = sizeof(float);
+    const bool strided_pad = uses_metal(rt);
 
     ggml_tensor * h_ts  = nullptr;
     ggml_tensor * h_bnd = nullptr;
@@ -792,7 +799,12 @@ static bool build_encoder(ggml_context * ctx, const t2_runtime & rt, const t2_mo
         ggml_tensor * ga = ggml_view_2d(ctx, h, D, n_enc, h->nb[1], 0);
         ggml_tensor * gb = ggml_view_2d(ctx, h, D, n_enc, h->nb[1], (size_t) D * es);
         h = ggml_mul(ctx, ga, ggml_sigmoid(ctx, gb));                             // [D, T]
-        ggml_tensor * ht = ggml_cont(ctx, ggml_transpose(ctx, h));                 // [T, D]
+        // Metal's pad kernel reads both input strides, so it can consume
+        // the transpose directly without materializing another [T, D] tensor.
+        ggml_tensor * ht = ggml_transpose(ctx, h);
+        if (!strided_pad) {
+            ht = ggml_cont(ctx, ht);
+        }
         ht = ggml_pad_ext(ctx, ht, Kc / 2, Kc / 2, 0, 0, 0, 0, 0, 0);              // [T + K - 1, D]
         h = ggml_ssm_conv(ctx, ggml_reshape_3d(ctx, ht, ht->ne[0], D, 1), L.dw_w); // [D, T, 1]
         h = ggml_reshape_2d(ctx, h, D, n_enc);
@@ -942,13 +954,11 @@ bool t2_encode(t2_runtime & rt, const t2_model & model, const float * mel, int n
         ggml_backend_tensor_set(g.pos, pos.data(), 0, ggml_nbytes(g.pos));
     }
     const auto status = ggml_backend_sched_graph_compute_async(rt.sched, g.gf);
-#ifdef GGML_USE_METAL
     // The input tensor owns a copy. Only debug dumps still need the original
     // features. Use Metal's execution window before waiting for the outputs.
-    if (status == GGML_STATUS_SUCCESS && prepare_next && !dump && rt.backend_gpu && ggml_backend_is_metal(rt.backend_gpu)) {
+    if (status == GGML_STATUS_SUCCESS && prepare_next && !dump && uses_metal(rt)) {
         prepare_next();
     }
-#endif
     ggml_backend_sched_synchronize(rt.sched);
     if (status != GGML_STATUS_SUCCESS) {
         T2_LOG_ERROR("%s: encoder graph compute failed\n", __func__);
