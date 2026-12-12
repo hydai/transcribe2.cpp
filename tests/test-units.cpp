@@ -404,6 +404,42 @@ static void test_wav_pcm24() {
     }
 }
 
+static void test_wav_blocks() {
+    // Extensible PCM, a padded odd chunk and 6-byte frames that straddle
+    // the first read boundary. Ignore trailing metadata.
+    constexpr uint32_t frames = 280001;
+    std::vector<uint8_t> wav = {
+        'R','I','F','F', 0,0,0,0, 'W','A','V','E', 'f','m','t',' ', 40,0,0,0,
+        0xfe,0xff, 2,0, 0x80,0x3e,0,0, 0,0x77,1,0, 6,0, 24,0, 22,0, 24,0, 3,0,0,0,
+        1,0,0,0, 0,0,16,0, 0x80,0,0,0xaa,0,0x38,0x9b,0x71,
+        'J','U','N','K', 3,0,0,0, 5,6,7,0, 'd','a','t','a', 0,0,0,0
+    };
+    size_t length_offset = wav.size() - 4;
+    wav.reserve(wav.size() + frames * 6 + 12);
+    std::vector<float> expected(frames);
+    for (uint32_t i = 0; i < frames; ++i) {
+        expected[i] = i / 16777216.0f;
+        wav.insert(wav.end(), { (uint8_t) i, (uint8_t) (i >> 8), (uint8_t) (i >> 16), 0, 0, 0 });
+    }
+    auto check = [&](uint32_t declared) {
+        write_u32(wav.data() + 4, (uint32_t) wav.size() - 8);
+        write_u32(wav.data() + length_offset, declared);
+        check_wav(wav.data(), wav.size(), expected);
+    };
+    check(0);
+    check(UINT32_MAX);
+    wav.insert(wav.end(), { 'L','I','S','T', 4,0,0,0, 0,0,0,0 });
+    check(frames * 6);
+
+    // Put the fmt chunk ID and its size on opposite sides of a refill.
+    const size_t extra = 768 * 1024 - 4 - 12;
+    wav.insert(wav.begin() + 12, extra, 0);
+    memcpy(wav.data() + 12, "JUNK", 4);
+    write_u32(wav.data() + 16, (uint32_t) extra - 8);
+    length_offset += extra;
+    check(frames * 6);
+}
+
 static void test_resample() {
     // a 1 kHz tone at 48 kHz -> 16 kHz keeps its amplitude
     std::vector<float> x(48000);
@@ -498,6 +534,7 @@ int main() {
     test_split_audio();
     test_wav_pcm16();
     test_wav_pcm24();
+    test_wav_blocks();
     test_resample();
     test_word_boundaries();
     if (g_failures) {
