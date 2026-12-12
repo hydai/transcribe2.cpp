@@ -367,8 +367,19 @@ int t2_compute_features(const t2_mel_config & cfg, const float * mel_filters, co
     if (n_threads == 1) {
         worker(0, n_frames);
     } else {
-        std::vector<std::thread> th;
         const int64_t per = (n_frames + n_threads - 1) / n_threads;
+#ifdef T2_USE_ACCELERATE
+        // Reuse the dispatch pool across chunks. Each job owns its FFT
+        // plan and writes a disjoint frame range before normalization.
+        auto batch = [&](size_t i) {
+            const int64_t f0 = (int64_t) i * per;
+            worker(f0, std::min(n_frames, f0 + per));
+        };
+        dispatch_apply_f((size_t) n_threads, DISPATCH_APPLY_AUTO, &batch, [](void * ctx, size_t i) {
+            (*static_cast<decltype(batch) *>(ctx))(i);
+        });
+#else
+        std::vector<std::thread> th;
         for (int t = 0; t < n_threads; ++t) {
             const int64_t f0 = t * per;
             const int64_t f1 = std::min(n_frames, f0 + per);
@@ -379,6 +390,7 @@ int t2_compute_features(const t2_mel_config & cfg, const float * mel_filters, co
         for (auto & t : th) {
             t.join();
         }
+#endif
     }
 
     // Walk contiguous mel bands together so the compiler can vectorize across

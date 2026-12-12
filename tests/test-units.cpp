@@ -167,6 +167,25 @@ static void test_mel_real_fft() {
     }
 }
 
+static void test_mel_parallel_frames() {
+    t2_mel_config cfg;
+    cfg.n_mels = 3;
+    const int freq = cfg.n_fft / 2 + 1;
+    std::vector<float> filters(cfg.n_mels * freq), window(cfg.win_length, 1.0f);
+    filters[0] = filters[freq + 3] = filters[3 * freq - 1] = 1.0f;
+    std::vector<float> serial, parallel;
+    // Cross the 64-frame threshold and leave a shorter final job.
+    for (int frames : { 64, 65, 321 }) {
+        std::vector<float> pcm(frames * cfg.hop_length + 7);
+        for (size_t i = 0; i < pcm.size(); ++i) {
+            pcm[i] = ((int) (i % 37) - 18) / 32.0f;
+        }
+        CHECK(t2_compute_features(cfg, filters.data(), window.data(), pcm.data(), pcm.size(), true, 1, serial) == frames);
+        CHECK(t2_compute_features(cfg, filters.data(), window.data(), pcm.data(), pcm.size(), true, 6, parallel) == frames);
+        CHECK(parallel == serial);
+    }
+}
+
 static void test_unicode() {
     CHECK(t2_nfkc_casefold("Straße") == "strasse");
     CHECK(t2_nfkc_casefold("ＡＢＣ") == "abc");  // fullwidth -> ASCII
@@ -393,6 +412,7 @@ int main() {
     test_vad();
     test_torch_randn();
     test_mel_real_fft();
+    test_mel_parallel_frames();
     test_unicode();
     test_ctc_align();
     test_ctc_word_times();
