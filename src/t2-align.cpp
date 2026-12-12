@@ -486,7 +486,8 @@ void t2_align_collect(const t2_align_classes & classes, const float * ctc_logits
         float * dst = out.scores.data() + (size_t) t * C;
         float mx = -std::numeric_limits<float>::infinity();
         for (int c = 0; c < C; ++c) {
-            dst[c] = row[classes.ids[c]];
+            // A reduced projection is already in sorted class order.
+            dst[c] = row[n_ctc == C ? c : classes.ids[c]];
             mx = std::max(mx, dst[c]);
         }
         for (int c = 0; c < C; ++c) {

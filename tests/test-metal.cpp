@@ -81,6 +81,46 @@ static bool run(t2_context & ctx, bool reuse, std::vector<std::vector<float>> & 
     return true;
 }
 
+static bool test_ctc_rows(t2_context & ctx) {
+    const int frames = 273;
+    const int vocab = ctx.model.hp.n_ctc_vocab;
+    std::vector<float> mel((size_t) frames * ctx.model.hp.n_mels);
+    for (size_t i = 0; i < mel.size(); ++i) {
+        mel[i] = ((int) (i % 37) - 18) / 16.0f;
+    }
+    t2_encoder_out full;
+    if (!t2_encode(ctx.rt, ctx.model, mel.data(), frames, T2_ALIGN_OUT_BOUNDARY, -1, 1, full) ||
+        full.n_ctc != vocab || full.n_enc == 0 || full.bnd_logits.empty()) {
+        return false;
+    }
+    for (int count : { 1, 33, 129 }) {
+        std::vector<int32_t> ids;
+        for (int i = 0; i < count - 1; ++i) {
+            ids.push_back(i * (vocab - 1) / (count - 1));
+        }
+        ids.push_back(vocab - 1);
+        t2_encoder_out out;
+        if (!t2_encode(ctx.rt, ctx.model, mel.data(), frames, T2_ALIGN_OUT_BOUNDARY, -1, 1, out, {}, &ids) ||
+            out.n_enc != full.n_enc || out.bnd_logits != full.bnd_logits ||
+            out.n_ctc != (ctx.model.mapped_weights ? count : vocab)) {
+            fprintf(stderr, "Unexpected CTC output for %d requested rows: %d columns\n", count, out.n_ctc);
+            return false;
+        }
+        for (int t = 0; t < out.n_enc; ++t) {
+            for (int i = 0; i < out.n_ctc; ++i) {
+                const int id = out.n_ctc == vocab ? i : ids[i];
+                const float expected = full.ctc_logits[t * vocab + id];
+                const float actual = out.ctc_logits[t * out.n_ctc + i];
+                if (actual != expected) {
+                    fprintf(stderr, "CTC frame %d class %d: expected %g, got %g\n", t, id, expected, actual);
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
 int main(int argc, char ** argv) {
     if (argc != 2) {
         return 1;
@@ -96,7 +136,7 @@ int main(int argc, char ** argv) {
         return 77;
     }
     std::vector<std::vector<float>> reference(67);
-    if (!run(*ctx, false, reference)) {
+    if (!test_ctc_rows(*ctx) || !run(*ctx, false, reference)) {
         return 1;
     }
     // Stale rows from the reference run could conceal a missed indexed write.

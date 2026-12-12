@@ -585,12 +585,12 @@ static int run(t2_context * ctx, const t2_full_params & params, const float * sa
                 }
             };
             if (!t2_encode(ctx->rt, model, feats.data(), n_frames[b], align_out, forced ? -1 : b * n_beams, n_beams,
-                           enc[b], prepare_next)) {
+                           enc[b], prepare_next, forced ? &fa_classes.ids : nullptr)) {
                 return -3;
             }
             if (forced) {
                 fa_chunks.emplace_back();
-                t2_align_collect(fa_classes, enc[b].ctc_logits.data(), enc[b].n_enc, hp.n_ctc_vocab, enc[b].n_mel,
+                t2_align_collect(fa_classes, enc[b].ctc_logits.data(), enc[b].n_enc, enc[b].n_ctc, enc[b].n_mel,
                                  hp.sub_factor, align_out == T2_ALIGN_OUT_BOUNDARY ? enc[b].bnd_logits.data() : nullptr,
                                  fa_chunks.back());
                 enc[b].ctc_logits.clear();

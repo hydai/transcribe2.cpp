@@ -85,7 +85,8 @@ struct t2_align_chunk_data {
     std::vector<float> bnd_logits;   // [n_mel][2] (empty: CTC times only)
 };
 
-// select and center the class columns of one chunk's CTC logits ([n_enc][n_ctc])
+// Select and center one chunk's CTC logits [n_enc][n_ctc]. Columns are either
+// the full vocabulary or the requested classes in classes.ids order.
 void t2_align_collect(const t2_align_classes & classes, const float * ctc_logits, int n_enc, int n_ctc, int n_mel,
                       int subsampling_factor, const float * bnd_logits, t2_align_chunk_data & out);
 

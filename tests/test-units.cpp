@@ -201,6 +201,16 @@ static void test_ctc_word_times() {
     std::vector<t2_align_chunk_data> chunks(2);
     t2_align_collect(classes, logits, 3, 5, 24, 8, nullptr, chunks[0]);
     t2_align_collect(classes, logits + 3 * 5, 3, 5, 22, 8, nullptr, chunks[1]);
+    // A reduced projection is packed in sorted label order, including blank.
+    std::vector<float> compact;
+    for (int t = 0; t < 3; ++t) {
+        for (int id : classes.ids) {
+            compact.push_back(logits[t * 5 + id]);
+        }
+    }
+    t2_align_chunk_data reduced;
+    t2_align_collect(classes, compact.data(), 3, (int) classes.ids.size(), 24, 8, nullptr, reduced);
+    CHECK(reduced.scores == chunks[0].scores);
     t2_align_text({}, words, classes, chunks, timed, unaligned, error);
     check_times();
 

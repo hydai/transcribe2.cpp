@@ -203,7 +203,8 @@ void t2_runtime_free(t2_runtime & rt);
 struct t2_encoder_out {
     int                n_enc  = 0;     // encoder frames
     int                n_mel  = 0;     // mel frames
-    std::vector<float> ctc_logits;     // [n_enc][n_ctc_vocab]
+    int                n_ctc  = 0;     // columns returned (full vocabulary or requested ids)
+    std::vector<float> ctc_logits;     // [n_enc][n_ctc]
     std::vector<float> bnd_logits;     // [n_mel][2]
 };
 
@@ -217,8 +218,10 @@ enum t2_align_outputs {
 // [slot, slot + n_slots) (unless slot < 0) and, optionally, the alignment head logits.
 // Metal may call prepare_next on this thread after copying mel and submitting the graph.
 // It may reuse the input storage, but must not touch the scheduler.
+// For forced alignment, sorted unique ctc_ids allow a reduced projection on mapped Metal models.
 bool t2_encode(t2_runtime & rt, const t2_model & model, const float * mel, int n_frames, int align_outputs,
-               int slot, int n_slots, t2_encoder_out & out, const std::function<void()> & prepare_next = {});
+               int slot, int n_slots, t2_encoder_out & out, const std::function<void()> & prepare_next = {},
+               const std::vector<int32_t> * ctc_ids = nullptr);
 
 // The scheduler and graph_meta are shared. Keep a step graph only for consecutive
 // single-token calls in one greedy loop, with no encoder or KV reorder in between.
