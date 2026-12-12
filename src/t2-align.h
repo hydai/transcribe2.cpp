@@ -32,9 +32,9 @@ struct t2_timed_word {
 std::vector<t2_align_word> t2_alignment_targets(const t2_vocab & vocab, const std::string & text,
                                                 const std::string & language, bool merge_bytes = false);
 
-// torchaudio.functional.forced_align (CTC Viterbi) on log-probabilities [T][C]; returns the label of
+// torchaudio.functional.forced_align (CTC Viterbi) on additive scores [T][C]; returns the label of
 // every frame (blank included), or false if the targets do not fit in T frames.
-bool t2_ctc_forced_align(const float * log_probs, int T, int C, const std::vector<int32_t> & targets, int32_t blank,
+bool t2_ctc_forced_align(const float * scores, int T, int C, const std::vector<int32_t> & targets, int32_t blank,
                          std::vector<int32_t> & frame_labels);
 
 struct t2_token_span {
@@ -68,7 +68,7 @@ void t2_align_chunk(const t2_align_params & p, const std::vector<t2_align_word> 
                     int n_enc, int n_ctc, int32_t blank, const float * bnd_logits, int n_mel,
                     std::vector<t2_timed_word> & timed, std::vector<std::string> & unaligned, std::string & error);
 
-// Alignment of one text over the chunks of long audio (forced alignment). The log-probabilities of
+// Alignment of one text over the chunks of long audio (forced alignment). The scores of
 // the CTC head are kept only for the classes of the text and the blank.
 struct t2_align_classes {
     std::vector<int32_t> ids; // sorted class ids (the labels of the text and the blank)
@@ -81,11 +81,11 @@ struct t2_align_classes {
 struct t2_align_chunk_data {
     int                n_frames = 0; // frames of the CTC head on this chunk
     int                n_mel    = 0; // valid spectrogram frames
-    std::vector<float> log_probs;    // [n_frames][classes] log-softmax over all CTC classes, columns subset
+    std::vector<float> scores;       // [n_frames][classes] logits centered over the retained classes
     std::vector<float> bnd_logits;   // [n_mel][2] (empty: CTC times only)
 };
 
-// select the class columns of one chunk's CTC logits ([n_enc][n_ctc]) after the log-softmax
+// select and center the class columns of one chunk's CTC logits ([n_enc][n_ctc])
 void t2_align_collect(const t2_align_classes & classes, const float * ctc_logits, int n_enc, int n_ctc, int n_mel,
                       int subsampling_factor, const float * bnd_logits, t2_align_chunk_data & out);
 

@@ -308,26 +308,6 @@ bool t2_place_word_boundaries(const std::vector<double> & start_scores, const st
 // timing helpers
 // ===========================================================================
 
-static void log_softmax_rows(const float * x, int T, int C, std::vector<float> & out) {
-    out.resize((size_t) T * C);
-    for (int t = 0; t < T; ++t) {
-        const float * r = x + (size_t) t * C;
-        float *       o = out.data() + (size_t) t * C;
-        float mx = -std::numeric_limits<float>::infinity();
-        for (int c = 0; c < C; ++c) {
-            mx = std::max(mx, r[c]);
-        }
-        double sum = 0.0;
-        for (int c = 0; c < C; ++c) {
-            sum += std::exp((double) (r[c] - mx));
-        }
-        const float lse = (float) std::log(sum);
-        for (int c = 0; c < C; ++c) {
-            o[c] = r[c] - mx - lse;
-        }
-    }
-}
-
 struct word_span {
     std::string text;
     int         start; // spectrogram frames
@@ -416,7 +396,7 @@ static void time_words(const t2_align_params & p, const std::vector<t2_align_wor
     }
 }
 
-// transformers' _align_row on log-probabilities [num_frames][C] (labels / blank in that class space);
+// transformers' _align_row on scores [num_frames][C] (labels / blank in that class space);
 // returns the label spans on the spectrogram frames, or false with `error` set
 static bool align_row(const t2_align_params & p, const float * lp_in, int num_frames, int C,
                       const std::vector<int32_t> & labels, int32_t blank, std::vector<std::pair<int, int>> & label_spans,
@@ -465,23 +445,13 @@ static bool align_row(const t2_align_params & p, const float * lp_in, int num_fr
 void t2_align_chunk(const t2_align_params & p, const std::vector<t2_align_word> & words, const float * ctc_logits,
                     int n_enc, int n_ctc, int32_t blank, const float * bnd_logits, int n_mel,
                     std::vector<t2_timed_word> & timed, std::vector<std::string> & unaligned, std::string & error) {
-    timed.clear();
-    unaligned.clear();
-    error.clear();
-    const std::vector<int32_t> labels = all_labels(words);
-    if (labels.empty()) {
-        return;
+    t2_align_classes classes;
+    classes.init(words, blank);
+    std::vector<t2_align_chunk_data> chunks(1);
+    if (classes.ids.size() > 1) {
+        t2_align_collect(classes, ctc_logits, n_enc, n_ctc, n_mel, p.subsampling_factor, bnd_logits, chunks[0]);
     }
-    // frames of the head on this chunk's valid spectrogram frames
-    const int num_frames = std::min(n_enc, (n_mel + p.subsampling_factor - 1) / p.subsampling_factor);
-    std::vector<float> lp;
-    log_softmax_rows(ctc_logits, num_frames, n_ctc, lp);
-    std::vector<std::pair<int, int>> label_spans;
-    if (!align_row(p, lp.data(), num_frames, n_ctc, labels, blank, label_spans, error)) {
-        unaligned_from(words, 0, unaligned);
-        return;
-    }
-    time_words(p, words, label_spans, bnd_logits, n_mel, timed, error);
+    t2_align_text(p, words, classes, chunks, timed, unaligned, error);
 }
 
 // ===========================================================================
@@ -507,12 +477,20 @@ void t2_align_collect(const t2_align_classes & classes, const float * ctc_logits
     const int C = (int) classes.ids.size();
     out.n_frames = T;
     out.n_mel    = n_mel;
-    out.log_probs.resize((size_t) T * C);
-    std::vector<float> row;
+    // Every Viterbi path consumes one score per frame, so the log-softmax
+    // normalizer would subtract the same constant from every path. Gather
+    // only reachable labels and center them to keep accumulated scores small.
+    out.scores.resize((size_t) T * C);
     for (int t = 0; t < T; ++t) {
-        log_softmax_rows(ctc_logits + (size_t) t * n_ctc, 1, n_ctc, row);
+        const float * row = ctc_logits + (size_t) t * n_ctc;
+        float * dst = out.scores.data() + (size_t) t * C;
+        float mx = -std::numeric_limits<float>::infinity();
         for (int c = 0; c < C; ++c) {
-            out.log_probs[(size_t) t * C + c] = row[classes.ids[c]];
+            dst[c] = row[classes.ids[c]];
+            mx = std::max(mx, dst[c]);
+        }
+        for (int c = 0; c < C; ++c) {
+            dst[c] -= mx;
         }
     }
     out.bnd_logits.clear();
@@ -544,7 +522,7 @@ void t2_align_text(const t2_align_params & p, const std::vector<t2_align_word> &
         }
         const auto & ch = chunks[0];
         std::vector<std::pair<int, int>> label_spans;
-        if (!align_row(p, ch.log_probs.data(), ch.n_frames, C, labels, blank, label_spans, error)) {
+        if (!align_row(p, ch.scores.data(), ch.n_frames, C, labels, blank, label_spans, error)) {
             unaligned_from(words, 0, unaligned);
             return;
         }
@@ -597,7 +575,7 @@ void t2_align_text(const t2_align_params & p, const std::vector<t2_align_word> &
         for (int c = first_chunk; c < last_chunk; ++c) {
             for (int t = 0; t < chunks[c].n_frames; ++t, ++row) {
                 for (int k = 0; k < Cs; ++k) {
-                    lp[(size_t) row * Cs + k] = chunks[c].log_probs[(size_t) t * C + sub[k]];
+                    lp[(size_t) row * Cs + k] = chunks[c].scores[(size_t) t * C + sub[k]];
                 }
             }
         }
