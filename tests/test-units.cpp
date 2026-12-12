@@ -228,6 +228,39 @@ static void test_split_audio() {
     CHECK(!chunked && one.size() == 1);
 }
 
+static void test_wav_pcm16() {
+    // Same 12 data bytes interpreted as mono, stereo or padded mono.
+    uint8_t wav[] = {
+        'R','I','F','F', 48,0,0,0, 'W','A','V','E', 'f','m','t',' ', 16,0,0,0,
+        1,0, 1,0, 0x80,0x3e,0,0, 0x00,0x7d,0,0, 2,0, 16,0,
+        'd','a','t','a', 12,0,0,0,
+        0,0x80, 0xff,0x7f, 0,0x80, 0,0x80, 0xff,0x7f, 0xff,0x7f
+    };
+    auto check = [&](int channels, int frame, const std::vector<float> & expected) {
+        wav[22] = (uint8_t) channels;
+        wav[29] = (uint8_t) (16000 * frame >> 8);
+        wav[32] = (uint8_t) frame;
+        const char * path = "test-units-pcm16.wav";
+        FILE * f = fopen(path, "wbx");
+        CHECK(f != nullptr);
+        if (!f) return;
+        CHECK(fwrite(wav, 1, sizeof(wav), f) == sizeof(wav));
+        CHECK(fclose(f) == 0);
+        std::vector<float> mono;
+        int sr = 0;
+        std::string err;
+        const bool ok = t2_read_wav(path, mono, sr, err);
+        CHECK(std::remove(path) == 0);
+        CHECK(ok == !expected.empty());
+        if (ok) CHECK(sr == 16000 && mono == expected);
+    };
+    const float hi = 32767.0f / 32768.0f;
+    check(1, 2, { -1, hi, -1, -1, hi, hi });
+    check(2, 4, { -1.0f / 65536.0f, -1, hi });
+    check(1, 4, { -1, -1, hi });
+    check(2, 2, {}); // too few bytes per frame
+}
+
 static void test_resample() {
     // a 1 kHz tone at 48 kHz -> 16 kHz keeps its amplitude
     std::vector<float> x(48000);
@@ -317,6 +350,7 @@ int main() {
     test_ctc_align();
     test_ctc_word_times();
     test_split_audio();
+    test_wav_pcm16();
     test_resample();
     test_word_boundaries();
     if (g_failures) {

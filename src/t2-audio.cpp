@@ -112,9 +112,29 @@ bool t2_read_wav(const std::string & path, std::vector<float> & mono, int & samp
     }
     const size_t bytes = bits / 8;
     const size_t frame = block_align ? block_align : bytes * channels;
+    if (frame < bytes * channels) {
+        err = "WAV block alignment is smaller than one frame";
+        return false;
+    }
     const size_t n_frames = data_size / frame;
 
     mono.assign(n_frames, 0.0f);
+    sample_rate = (int) rate;
+    // Fixed strides let the compiler vectorize packed PCM16. The sum of
+    // two int16 samples fits exactly in a float, including opposite signs.
+    if (is_pcm && bits == 16 && channels == 1 && frame == 2) {
+        for (size_t i = 0; i < n_frames; ++i) {
+            mono[i] = (int16_t) rd_u16(data + 2 * i) / 32768.0f;
+        }
+        return true;
+    }
+    if (is_pcm && bits == 16 && channels == 2 && frame == 4) {
+        for (size_t i = 0; i < n_frames; ++i) {
+            const uint8_t * p = data + 4 * i;
+            mono[i] = ((int16_t) rd_u16(p) + (int16_t) rd_u16(p + 2)) / 65536.0f;
+        }
+        return true;
+    }
     for (size_t i = 0; i < n_frames; ++i) {
         double acc = 0.0;
         for (size_t c = 0; c < channels; ++c) {
@@ -144,7 +164,6 @@ bool t2_read_wav(const std::string & path, std::vector<float> & mono, int & samp
         }
         mono[i] = (float) (acc / channels);
     }
-    sample_rate = (int) rate;
     return true;
 }
 
