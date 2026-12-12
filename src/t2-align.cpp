@@ -162,26 +162,37 @@ bool t2_ctc_forced_align(const float * lp, int T, int C, const std::vector<int32
             back[(size_t) t * S + 0] = 0;
             startloop += 1;
         }
-        for (int i = startloop; i < end; ++i) {
-            const float x0 = A(t - 1, i);
-            const float x1 = A(t - 1, i - 1);
-            float       x2 = neg_inf;
-            const int   label = (i % 2 == 0) ? blank : targets[i / 2];
-            if (i % 2 != 0 && i != 1 && targets[i / 2] != targets[i / 2 - 1]) {
-                x2 = A(t - 1, i - 2);
-            }
-            float result;
-            if (x2 > x1 && x2 > x0) {
-                result = x2;
-                back[(size_t) t * S + i] = 2;
-            } else if (x1 > x0 && x1 > x2) {
-                result = x1;
-                back[(size_t) t * S + i] = 1;
-            } else {
-                result = x0;
-                back[(size_t) t * S + i] = 0;
-            }
-            A(t, i) = result + LP(t, label);
+        const float * prev = &A(t - 1, 0);
+        float * curr = &A(t, 0);
+        int8_t * step = back.data() + (size_t) t * S;
+        const float * scores = lp + (size_t) t * C;
+        // Only a non-repeating label can skip the preceding blank. Keep
+        // strict comparisons: if the two advances tie, stay in this state.
+        auto emit_label = [&](int i) {
+            const int j = i / 2;
+            const float x0 = prev[i];
+            const float x1 = prev[i - 1];
+            const float x2 = j > 0 && targets[j] != targets[j - 1] ? prev[i - 2] : neg_inf;
+            const bool two = (x2 > x1) & (x2 > x0);
+            const bool one = (x1 > x0) & (x1 > x2);
+            curr[i] = (two ? x2 : one ? x1 : x0) + scores[targets[j]];
+            step[i] = two ? 2 : one ? 1 : 0;
+        };
+        auto emit_blank = [&](int i) {
+            const bool one = prev[i - 1] > prev[i];
+            curr[i] = (one ? prev[i - 1] : prev[i]) + scores[blank];
+            step[i] = one;
+        };
+        int i = startloop;
+        if (i < end && i % 2 == 0) {
+            emit_blank(i++);
+        }
+        for (; i + 1 < end; i += 2) {
+            emit_label(i);
+            emit_blank(i + 1);
+        }
+        if (i < end) {
+            emit_label(i);
         }
     }
     const int idx1 = (T - 1) % 2;

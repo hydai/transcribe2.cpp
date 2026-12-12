@@ -168,6 +168,14 @@ static void test_ctc_align() {
     CHECK(!t2_ctc_forced_align(lp.data(), 2, C, { 0, 0 }, 2, path));
     CHECK(t2_ctc_forced_align(lp.data(), 3, C, { 0, 0 }, 2, path));
     CHECK((path == std::vector<int32_t>{ 0, 2, 0 }));
+
+    // At the last frame both advances into label 1 score higher than
+    // staying, but tie each other. Preserve the reference stay rule.
+    const float tie[] = { 0, 0, 1,  0, 0, 1,  0, 0, 0 };
+    CHECK(t2_ctc_forced_align(tie, 3, C, { 0, 1 }, 2, path));
+    CHECK((path == std::vector<int32_t>{ 0, 1, 1 }));
+    CHECK(t2_ctc_forced_align(tie, 3, C, {}, 2, path));
+    CHECK((path == std::vector<int32_t>{ 2, 2, 2 }));
 }
 
 static void test_ctc_word_times() {
