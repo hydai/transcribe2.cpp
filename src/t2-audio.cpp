@@ -296,6 +296,13 @@ std::vector<float> t2_resample(const std::vector<float> & in, int sr_in, int sr_
     if (use_table && n_out >= 32768) {
         jobs = std::min<int64_t>(n_out / 16384, t2_default_n_threads());
     }
+    // Bound both the input span per block and the filter bank. This
+    // includes 44.1 kHz -> 16 kHz (M=441, L=160) and integer decimation.
+    constexpr int64_t block = 2048;
+    std::vector<double> filters;
+    if (M > L && M <= 12 * L && M <= 512 && n_out / jobs >= block) {
+        filters.assign(table.begin(), table.end());
+    }
 #endif
     // Partition output indices, not input samples. Each range reads the full
     // input and uses the same absolute phase and tap order at its boundaries.
@@ -303,25 +310,28 @@ std::vector<float> t2_resample(const std::vector<float> & in, int sr_in, int sr_
         const int64_t begin = n_out * (int64_t) job / jobs;
         const int64_t end   = n_out * (int64_t) (job + 1) / jobs;
 #ifdef T2_USE_ACCELERATE
-        // Integer decimation uses a single filter. Bound the scratch
-        // space for each worker even for unusual input rates.
-        constexpr int64_t block = 2048;
-        constexpr int64_t max_stride = 12; // up to 192 kHz -> 16 kHz
-        if (L == 1 && M <= max_stride && end - begin >= block) {
-            const std::vector<double> filter(table.begin(), table.end());
-            std::vector<double> signal((block - 1) * M + n_taps), result(block);
+        if (!filters.empty()) {
+            std::vector<double> signal(block * M / L + n_taps), result((block + L - 1) / L);
             for (int64_t j = begin; j < end; j += block) {
                 const int64_t count = std::min(block, end - j);
-                const int64_t start = j * M - half;
-                const int64_t stop  = (j + count - 1) * M + half + 1;
+                const int64_t first = j * M / L;
+                const int64_t start = first - half;
+                const int64_t stop  = (j + count - 1) * M / L + half + 1;
                 const int64_t lo    = std::max<int64_t>(0, start);
                 const int64_t hi    = std::min(n_in, stop);
                 if (hi < stop) {
                     std::fill(signal.begin() + (hi - start), signal.begin() + (stop - start), 0.0);
                 }
                 vDSP_vspdp(in.data() + lo, 1, signal.data() + (lo - start), 1, hi - lo);
-                vDSP_desampD(signal.data(), M, filter.data(), result.data(), count, n_taps);
-                vDSP_vdpsp(result.data(), 1, out.data() + j, 1, count);
+                // Every L outputs the same phase recurs M inputs later.
+                // Start at the absolute phase, even inside a worker block.
+                for (int64_t q = 0; q < std::min(L, count); ++q) {
+                    const int64_t num = (j + q) * M;
+                    const int64_t n = 1 + (count - 1 - q) / L;
+                    const double * w = filters.data() + (num % L) * n_taps;
+                    vDSP_desampD(signal.data() + (num / L - first), M, w, result.data(), n, n_taps);
+                    vDSP_vdpsp(result.data(), 1, out.data() + j + q, L, n);
+                }
             }
             return;
         }
