@@ -21,6 +21,9 @@ endif()
 if (T2_TEST_MODEL AND T2_TEST_SAMPLES AND TARGET transcribe2-cli)
     find_package(Python3 COMPONENTS Interpreter)
     if (Python3_FOUND)
+        add_test(NAME cli-audio
+                 COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test-cli-audio.py
+                         $<TARGET_FILE:transcribe2-cli> ${T2_TEST_MODEL} ${T2_TEST_SAMPLES})
         add_test(NAME samples
                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/run-samples.py
                          -m ${T2_TEST_MODEL} --samples ${T2_TEST_SAMPLES} --cli $<TARGET_FILE:transcribe2-cli>
