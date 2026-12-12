@@ -242,6 +242,29 @@ static void test_resample() {
         err = std::max(err, std::fabs(y[i] - ref));
     }
     CHECK(err < 1e-3);
+
+    // Compare uneven output partitions with serial, phase-aligned windows.
+    // The extra 0.1 s on each side covers the full sinc filter.
+    for (int sr : { 44100, 48000 }) {
+        std::vector<float> input(4 * sr + 37);
+        uint32_t seed = 1;
+        for (float & v : input) {
+            seed = seed * 1664525u + 1013904223u;
+            v = (seed >> 9) / 4194304.0f - 1.0f;
+        }
+        const auto whole = t2_resample(input, sr, 16000);
+        CHECK(whole.size() == input.size() * 16000 / sr);
+        for (int s = 0; s < 4; ++s) {
+            const int start = s == 0 ? 0 : s * sr - sr / 10;
+            const int end = s == 3 ? (int) input.size() : (s + 1) * sr + sr / 10;
+            const std::vector<float> window(input.begin() + start, input.begin() + end);
+            const auto part = t2_resample(window, sr, 16000);
+            const size_t offset = s == 0 ? 0 : 1600;
+            const size_t count = s == 3 ? input.size() * 16000 / sr - 48000 : 16000;
+            CHECK(part.size() >= offset + count && whole.size() >= s * 16000 + count &&
+                  memcmp(part.data() + offset, whole.data() + s * 16000, count * sizeof(float)) == 0);
+        }
+    }
 }
 
 static void test_word_boundaries() {

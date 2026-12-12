@@ -18,6 +18,10 @@
 #include <cstring>
 #include <limits>
 
+#ifdef T2_USE_ACCELERATE
+#include <dispatch/dispatch.h>
+#endif
+
 #if defined(_WIN32)
 #    define t2_popen  _popen
 #    define t2_pclose _pclose
@@ -266,34 +270,56 @@ std::vector<float> t2_resample(const std::vector<float> & in, int sr_in, int sr_
     const int64_t n_in  = (int64_t) in.size();
     const int64_t n_out = (int64_t) ((n_in * L) / M);
     std::vector<float> out((size_t) n_out);
-    std::vector<float> taps(n_taps);
-    for (int64_t j = 0; j < n_out; ++j) {
-        const int64_t num  = j * M;
-        const int64_t base = num / L;   // integer input position
-        const int64_t p    = num % L;   // phase
-        const float * w;
-        if (use_table) {
-            w = table.data() + p * n_taps;
-        } else {
-            double sum = 0.0;
-            const double frac = (double) p / L;
+    int64_t jobs = 1;
+#ifdef T2_USE_ACCELERATE
+    // Amortize dispatch overhead and keep the on-demand filter path serial.
+    if (use_table && n_out >= 32768) {
+        jobs = std::min<int64_t>(n_out / 16384, t2_default_n_threads());
+    }
+#endif
+    // Partition output indices, not input samples. Each range reads the full
+    // input and uses the same absolute phase and tap order at its boundaries.
+    auto resample = [&](size_t job) {
+        const int64_t begin = n_out * (int64_t) job / jobs;
+        const int64_t end   = n_out * (int64_t) (job + 1) / jobs;
+        std::vector<float> taps(use_table ? 0 : n_taps);
+        for (int64_t j = begin; j < end; ++j) {
+            const int64_t num  = j * M;
+            const int64_t base = num / L;   // integer input position
+            const int64_t p    = num % L;   // phase
+            const float * w;
+            if (use_table) {
+                w = table.data() + p * n_taps;
+            } else {
+                double sum = 0.0;
+                const double frac = (double) p / L;
+                for (int k = 0; k < n_taps; ++k) {
+                    taps[k] = (float) kernel(frac - (k - half));
+                    sum += taps[k];
+                }
+                for (int k = 0; k < n_taps; ++k) {
+                    taps[k] = (float) (taps[k] / sum);
+                }
+                w = taps.data();
+            }
+            double acc = 0.0;
             for (int k = 0; k < n_taps; ++k) {
-                taps[k] = (float) kernel(frac - (k - half));
-                sum += taps[k];
+                const int64_t i = base + k - half;
+                if (i >= 0 && i < n_in) {
+                    acc += (double) w[k] * in[(size_t) i];
+                }
             }
-            for (int k = 0; k < n_taps; ++k) {
-                taps[k] = (float) (taps[k] / sum);
-            }
-            w = taps.data();
+            out[(size_t) j] = (float) acc;
         }
-        double acc = 0.0;
-        for (int k = 0; k < n_taps; ++k) {
-            const int64_t i = base + k - half;
-            if (i >= 0 && i < n_in) {
-                acc += (double) w[k] * in[(size_t) i];
-            }
-        }
-        out[(size_t) j] = (float) acc;
+    };
+    if (jobs == 1) {
+        resample(0);
+#ifdef T2_USE_ACCELERATE
+    } else {
+        dispatch_apply_f((size_t) jobs, DISPATCH_APPLY_AUTO, &resample, [](void * ctx, size_t i) {
+            (*static_cast<decltype(resample) *>(ctx))(i);
+        });
+#endif
     }
     return out;
 }
