@@ -279,13 +279,40 @@ std::vector<t2_beam_candidate> t2_beam_candidates(const float * logits, int n_vo
 #ifdef T2_USE_ACCELERATE
     jobs = std::max(1, std::min(n_threads, N));
 #endif
-    // Each task owns its scratch space and writes only its beams' candidate
-    // ranges. Keep the reduction order within each row unchanged.
+    auto better = [](const t2_beam_candidate & a, const t2_beam_candidate & c) {
+        if (a.score != c.score) {
+            return a.score > c.score;
+        }
+        return a.beam != c.beam ? a.beam < c.beam : a.token < c.token;
+    };
+    // Each task owns its scratch space and writes only its beams' candidate ranges.
     auto score_rows = [&](size_t job) {
         std::vector<float> lp(n_vocab);
+#ifndef T2_USE_ACCELERATE
         std::vector<int32_t> idx(n_vocab);
+#endif
         for (int b = (int) job; b < N; b += jobs) {
             log_softmax_f32(logits + (size_t) b * n_vocab, n_vocab, lp.data());
+#ifdef T2_USE_ACCELERATE
+            for (int v = 0; v < n_vocab; ++v) {
+                lp[v] += running_scores[b];
+            }
+            // Keep the worst retained candidate at the root. Later tokens
+            // lose ties, and the final sort below orders all retained rows.
+            auto first = all.begin() + (size_t) b * per_beam;
+            auto last = first + per_beam;
+            for (int v = 0; v < per_beam; ++v) {
+                first[v] = { lp[v], b, v };
+            }
+            std::make_heap(first, last, better);
+            for (int v = per_beam; v < n_vocab; ++v) {
+                if (lp[v] > first->score) {
+                    std::pop_heap(first, last, better);
+                    *(last - 1) = { lp[v], b, v };
+                    std::push_heap(first, last, better);
+                }
+            }
+#else
             for (int v = 0; v < n_vocab; ++v) {
                 lp[v] += running_scores[b];
                 idx[v] = v;
@@ -296,6 +323,7 @@ std::vector<t2_beam_candidate> t2_beam_candidates(const float * logits, int n_vo
             for (int k = 0; k < per_beam; ++k) {
                 all[(size_t) b * per_beam + k] = { lp[idx[k]], b, idx[k] };
             }
+#endif
         }
     };
     if (jobs == 1) {
@@ -307,12 +335,7 @@ std::vector<t2_beam_candidate> t2_beam_candidates(const float * logits, int n_vo
         });
 #endif
     }
-    std::stable_sort(all.begin(), all.end(), [&](const t2_beam_candidate & a, const t2_beam_candidate & c) {
-        if (a.score != c.score) {
-            return a.score > c.score;
-        }
-        return (int64_t) a.beam * n_vocab + a.token < (int64_t) c.beam * n_vocab + c.token;
-    });
+    std::stable_sort(all.begin(), all.end(), better);
     all.resize(K);
     return all;
 }
