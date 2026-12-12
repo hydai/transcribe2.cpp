@@ -4,10 +4,12 @@
 // unit tests for the model-independent parts of transcribe2
 #include "t2-align.h"
 #include "t2-audio.h"
+#include "t2-context.h"
 #include "t2-mel.h"
 #include "t2-unicode.h"
 #include "t2-vad.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <string>
@@ -22,6 +24,27 @@ static int g_failures = 0;
             ++g_failures;                                                          \
         }                                                                          \
     } while (0)
+
+static void test_greedy_token() {
+    for (int n : { 1, 37, 16384 }) {
+        std::vector<float> scores(n, -4.0f);
+        auto check = [&]() {
+            auto first = std::max_element(scores.begin(), scores.end());
+            CHECK(t2_greedy_token(scores.data(), n) == first - scores.begin());
+        };
+        check(); // all equal
+        scores.back() = -1.0f;
+        check();
+        scores[n / 3] = scores[n / 2] = -1.0f; // ties across SIMD lanes and blocks
+        check();
+        scores.back() = INFINITY;
+        check();
+        scores[n / 2] = NAN;
+        check();
+        scores.front() = NAN;
+        check();
+    }
+}
 
 static void test_torch_randn() {
     // torch.Generator().manual_seed(n); torch.randn(n, generator=g)
@@ -223,6 +246,7 @@ static void test_vad() {
 }
 
 int main() {
+    test_greedy_token();
     test_vad();
     test_torch_randn();
     test_mel_real_fft();

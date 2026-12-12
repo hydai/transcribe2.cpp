@@ -35,6 +35,10 @@
 #include <string>
 #include <vector>
 
+#ifdef T2_USE_ACCELERATE
+#include <Accelerate/Accelerate.h>
+#endif
+
 // ---------------------------------------------------------------------------
 // params
 // ---------------------------------------------------------------------------
@@ -143,6 +147,24 @@ static void reset_results(t2_context * ctx) {
     ctx->has_align_error = false;
 }
 
+int32_t t2_greedy_token(const float * logits, int n_vocab) {
+#ifdef T2_USE_ACCELERATE
+    // vDSP_maxvi picks the first maximum for unit stride, but its NaN
+    // handling differs from max_element. Keep this check vectorizable.
+    bool has_nan = false;
+    for (int i = 0; i < n_vocab; ++i) {
+        has_nan |= std::isnan(logits[i]);
+    }
+    if (!has_nan) {
+        float value;
+        vDSP_Length index;
+        vDSP_maxvi(logits, 1, &value, &index, n_vocab);
+        return (int32_t) index;
+    }
+#endif
+    return (int32_t) (std::max_element(logits, logits + n_vocab) - logits);
+}
+
 // Greedy decoding of `n_seq` sequences (decoder slots 0 .. n_seq-1) in lockstep. Every sequence
 // starts with the same prompt and stops at <|endoftext|> or when it reaches max_length tokens.
 int t2_greedy_decode(t2_context * ctx, const std::vector<int32_t> & prompt, int max_length, int n_seq,
@@ -177,7 +199,7 @@ int t2_greedy_decode(t2_context * ctx, const std::vector<int32_t> & prompt, int 
                 continue;
             }
             const float * l = logits.data() + (size_t) s * n_vocab;
-            const int32_t next = (int32_t) (std::max_element(l, l + n_vocab) - l);
+            const int32_t next = t2_greedy_token(l, n_vocab);
             if (next == ctx->vocab.eos_id) {
                 done[s] = true;
                 continue;

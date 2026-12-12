@@ -50,6 +50,9 @@ bool t2_is_auto_language(const char * lang);
 bool t2_build_prompt(t2_context * ctx, const char * language, enum t2_transcript_mode mode,
                      std::vector<int32_t> & prompt, std::string & language_out);
 
+// First maximum in one nonempty row of decoder logits, including ties.
+int32_t t2_greedy_token(const float * logits, int n_vocab);
+
 // greedy decoding of n_seq sequences (decoder slots 0 .. n_seq-1) that all start with `prompt`
 int t2_greedy_decode(t2_context * ctx, const std::vector<int32_t> & prompt, int max_length, int n_seq,
                      const std::vector<bool> & skip, std::vector<std::vector<int32_t>> & generated);
