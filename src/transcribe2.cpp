@@ -250,9 +250,13 @@ struct beam_chunk {
 
 void log_softmax_f32(const float * x, int n, float * out) {
     float mx = -INFINITY;
+#ifdef T2_USE_ACCELERATE
+    vDSP_maxv(x, 1, &mx, n);
+#else
     for (int i = 0; i < n; ++i) {
         mx = std::max(mx, x[i]);
     }
+#endif
     double sum = 0.0;
     for (int i = 0; i < n; ++i) {
         sum += std::exp((double) (x[i] - mx));

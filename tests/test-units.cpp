@@ -78,6 +78,42 @@ static void test_beam_candidates() {
     }
 }
 
+static void test_beam_scores() {
+    // Compare with scalar log-softmax and a full stable sort, including
+    // masked tokens and a maximum in the last (possibly partial) block.
+    const std::vector<float> scores = { 0.0f, -0.125f, -0.25f, -1e9f };
+    for (int vocab : { 255, 256, 257, 513, 16384 }) {
+        std::vector<float> logits(scores.size() * vocab);
+        std::vector<t2_beam_candidate> expected;
+        for (int b = 0; b < (int) scores.size(); ++b) {
+            float * row = logits.data() + b * vocab;
+            for (int v = 0; v < vocab; ++v) {
+                row[v] = v % 17 == 0 ? -INFINITY : -0.125f * ((31 * v + b) % 113);
+            }
+            row[vocab - 1] = 1.0f;
+            const float mx = *std::max_element(row, row + vocab);
+            double sum = 0.0;
+            for (int v = 0; v < vocab; ++v) {
+                sum += std::exp((double) (row[v] - mx));
+            }
+            const float lse = (float) std::log(sum);
+            for (int v = 0; v < vocab; ++v) {
+                expected.push_back({ row[v] - mx - lse + scores[b], b, v });
+            }
+        }
+        std::stable_sort(expected.begin(), expected.end(), [](const t2_beam_candidate & a,
+                                                              const t2_beam_candidate & b) {
+            return a.score > b.score;
+        });
+        const auto actual = t2_beam_candidates(logits.data(), vocab, scores, 6);
+        CHECK(actual.size() == 2 * scores.size());
+        for (size_t i = 0; i < actual.size(); ++i) {
+            CHECK(actual[i].beam == expected[i].beam && actual[i].token == expected[i].token);
+            CHECK(actual[i].score == expected[i].score);
+        }
+    }
+}
+
 static void test_torch_randn() {
     // Compare with the standard engine across both MT wrap points, including
     // a regenerated tail crossing into the next 624-word block.
@@ -409,6 +445,7 @@ static void test_vad() {
 int main() {
     test_greedy_token();
     test_beam_candidates();
+    test_beam_scores();
     test_vad();
     test_torch_randn();
     test_mel_real_fft();
