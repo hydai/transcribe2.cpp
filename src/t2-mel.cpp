@@ -173,6 +173,14 @@ void t2_torch_randn(uint64_t seed, int64_t n, float * out, int n_threads) {
 
 namespace {
 
+// Match torch's float32 magnitude and rounding before squaring.
+float bin_power(double real, double imag) {
+    const float re  = (float) real;
+    const float im  = (float) imag;
+    const float mag = std::sqrt(re * re + im * im);
+    return mag * mag;
+}
+
 struct fft_plan {
     int n = 0;
     std::vector<int> rev;
@@ -217,25 +225,25 @@ struct fft_plan {
         }
     }
 
-    // Real input, only bins 0 through n/2 are consumed.
-    void run_real(std::complex<double> * x) {
 #ifdef T2_USE_ACCELERATE
-        if (setup) {
-            DSPDoubleSplitComplex z = { packed.data(), packed.data() + n / 2 };
-            for (int k = 0; k < n / 2; ++k) {
-                z.realp[k] = x[2 * k].real();
-                z.imagp[k] = x[2 * k + 1].real();
-            }
-            vDSP_fft_zripD(setup, &z, 1, log2n, kFFTDirection_Forward);
-            // vDSP doubles the forward real FFT and packs Nyquist alongside DC.
-            x[0]     = { 0.5 * z.realp[0], 0.0 };
-            x[n / 2] = { 0.5 * z.imagp[0], 0.0 };
-            for (int k = 1; k < n / 2; ++k) {
-                x[k] = { 0.5 * z.realp[k], 0.5 * z.imagp[k] };
-            }
-            return;
+    void power_vdsp(const float * frame, const double * win, float * power) {
+        // Window directly into vDSP's split even/odd input.
+        DSPDoubleSplitComplex z = { packed.data(), packed.data() + n / 2 };
+        for (int k = 0; k < n / 2; ++k) {
+            z.realp[k] = frame[2 * k]     * win[2 * k];
+            z.imagp[k] = frame[2 * k + 1] * win[2 * k + 1];
         }
+        vDSP_fft_zripD(setup, &z, 1, log2n, kFFTDirection_Forward);
+        // vDSP doubles the forward real FFT and packs Nyquist alongside DC.
+        power[0]     = bin_power(0.5 * z.realp[0], 0.0);
+        power[n / 2] = bin_power(0.5 * z.imagp[0], 0.0);
+        for (int k = 1; k < n / 2; ++k) {
+            power[k] = bin_power(0.5 * z.realp[k], 0.5 * z.imagp[k]);
+        }
+    }
 #endif
+
+    void run_radix2(std::complex<double> * x) {
         for (int i = 0; i < n; ++i) {
             if (i < rev[i]) {
                 std::swap(x[i], x[rev[i]]);
@@ -324,15 +332,23 @@ int t2_compute_features(const t2_mel_config & cfg, const float * mel_filters, co
 
     auto worker = [&](int64_t f0, int64_t f1) {
         fft_plan plan(is_pow2(n_fft) ? n_fft : 2);
-        std::vector<std::complex<double>> buf(n_fft);
+        std::vector<std::complex<double>> buf;
         std::vector<float> power(n_freq);
-        for (int64_t f = f0; f < f1; ++f) {
-            const float * frame = padded.data() + f * hop;
+        auto compute_power = [&](const float * frame) {
+#ifdef T2_USE_ACCELERATE
+            if (plan.setup) {
+                plan.power_vdsp(frame, win.data(), power.data());
+                return;
+            }
+#endif
+            if (buf.empty()) {
+                buf.resize(n_fft);
+            }
             for (int k = 0; k < n_fft; ++k) {
                 buf[k] = { frame[k] * win[k], 0.0 };
             }
             if (is_pow2(n_fft)) {
-                plan.run_real(buf.data());
+                plan.run_radix2(buf.data());
             } else {
                 std::vector<std::complex<double>> tmp(n_freq);
                 for (int m = 0; m < n_freq; ++m) {
@@ -346,12 +362,11 @@ int t2_compute_features(const t2_mel_config & cfg, const float * mel_filters, co
                 std::copy(tmp.begin(), tmp.end(), buf.begin());
             }
             for (int m = 0; m < n_freq; ++m) {
-                // torch: sqrt(re^2 + im^2)^2 in float32
-                const float re  = (float) buf[m].real();
-                const float im  = (float) buf[m].imag();
-                const float mag = std::sqrt(re * re + im * im);
-                power[m] = mag * mag;
+                power[m] = bin_power(buf[m].real(), buf[m].imag());
             }
+        };
+        for (int64_t f = f0; f < f1; ++f) {
+            compute_power(padded.data() + f * hop);
             float * o = out.data() + f * n_mels;
             for (int b = 0; b < n_mels; ++b) {
                 const float * fb  = mel_filters + (size_t) b * n_freq;
