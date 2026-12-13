@@ -2,12 +2,47 @@
 // Copyright 2026 The transcribe2.cpp Authors
 // Compare Metal inference with sequential feature preparation and a fresh graph per token.
 #include "t2-context.h"
+#include "gguf.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <memory>
 #include <vector>
+
+// Use the file reader as an independent reference even when the model was
+// parsed and bound directly from the Metal mapping.
+static bool test_model_metadata(const t2_context & ctx, const char * path) {
+    std::unique_ptr<gguf_context, decltype(&gguf_free)> ref(
+        gguf_init_from_file(path, {true, nullptr}), gguf_free);
+    if (!ref || (size_t) gguf_get_n_tensors(ref.get()) != ctx.model.tensors.size()) {
+        return false;
+    }
+    const auto * base = static_cast<const uint8_t *>(ctx.model.mapped_weights.get());
+    for (int64_t i = 0; i < gguf_get_n_tensors(ref.get()); ++i) {
+        const char * name = gguf_get_tensor_name(ref.get(), i);
+        const auto it = ctx.model.tensors.find(name);
+        if (it == ctx.model.tensors.end() || it->second->type != gguf_get_tensor_type(ref.get(), i) ||
+            ggml_nbytes(it->second) != gguf_get_tensor_size(ref.get(), i)) {
+            fprintf(stderr, "Tensor metadata mismatch for %s\n", name);
+            return false;
+        }
+        if (base && it->second->data != base + gguf_get_data_offset(ref.get()) + gguf_get_tensor_offset(ref.get(), i)) {
+            fprintf(stderr, "Mapped address mismatch for %s\n", name);
+            return false;
+        }
+    }
+    auto tokens_match = [&](const char * key, const t2_bpe & bpe) {
+        const int64_t id = gguf_find_key(ref.get(), key);
+        if (id < 0 || gguf_get_arr_n(ref.get(), id) != bpe.tokens.size()) return false;
+        for (size_t i = 0; i < bpe.tokens.size(); ++i) {
+            if (bpe.tokens[i] != gguf_get_arr_str(ref.get(), id, i)) return false;
+        }
+        return true;
+    };
+    return tokens_match("tokenizer.ggml.tokens", ctx.vocab.main) &&
+           tokens_match("tokenizer.align.tokens", ctx.vocab.align);
+}
 
 static bool run(t2_context & ctx, bool reuse, std::vector<std::vector<float>> & reference, bool lookahead = false) {
     auto & rt = ctx.rt;
@@ -239,6 +274,10 @@ int main(int argc, char ** argv) {
     if (ctx->rt.kv_align <= 1) {
         fprintf(stderr, "Skipping test without Metal flash attention\n");
         return 77;
+    }
+    if (!test_model_metadata(*ctx, argv[1])) {
+        fprintf(stderr, "Model does not match the GGUF file reader\n");
+        return 1;
     }
     std::vector<std::vector<float>> reference(67);
     if (!test_ctc_rows(*ctx) || !run(*ctx, false, reference)) {

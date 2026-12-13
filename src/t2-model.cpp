@@ -27,6 +27,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <utility>
 
 #define T2_ARCH "cohere_asr_v2"
 #define T2_FORMAT_VERSION 2
@@ -206,47 +207,51 @@ static void load_bpe(const gguf_reader & r, const std::string & prefix_tokens, c
 }
 
 #if defined(GGML_USE_METAL) && defined(__aarch64__)
-// Metal can read immutable GGUF tensors directly. Check every span before
-// binding any tensors, so an incompatible layout can still use the reader.
-static void map_metal_weights(FILE * file, gguf_context * gguf, t2_model & model, ggml_backend_buffer_type_t buft) {
+// Read the metadata and weights from one mapping of the same open file.
+// Keep it local until every tensor can be bound to the Metal buffer.
+static size_t map_metal_file(FILE * file, ggml_backend_buffer_type_t buft, std::shared_ptr<void> & mapping) {
     auto * dev = ggml_backend_buft_get_device(buft);
     if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU ||
         ggml_backend_dev_backend_reg(dev) != ggml_backend_metal_reg() ||
         std::getenv("GGML_METAL_SHARED_BUFFERS_DISABLE")) {
-        return;
+        return 0;
     }
     ggml_backend_dev_props props{};
     ggml_backend_dev_get_props(dev, &props);
     struct stat st{};
     if (!props.caps.mmap_support || !props.caps.buffer_from_host_ptr ||
         fstat(fileno(file), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
-        return;
+        return 0;
     }
     const size_t size = (size_t) st.st_size;
+    if (size > ggml_backend_buft_get_max_size(buft)) {
+        return 0;
+    }
+    void * base = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fileno(file), 0);
+    if (base == MAP_FAILED) {
+        return 0;
+    }
+    mapping.reset(base, [size](void * ptr) { munmap(ptr, size); });
+    return size;
+}
+
+static ggml_backend_buffer_t bind_metal_weights(void * base, size_t size, gguf_context * gguf,
+                                                ggml_backend_buffer_type_t buft) {
     const size_t data = gguf_get_data_offset(gguf);
     const size_t alignment = ggml_backend_buft_get_alignment(buft);
-    if (data >= size || size > ggml_backend_buft_get_max_size(buft)) {
-        return;
+    if (data >= size) {
+        return nullptr;
     }
     size_t largest = 0;
     for (int64_t i = 0; i < gguf_get_n_tensors(gguf); ++i) {
         const size_t off = gguf_get_tensor_offset(gguf, i);
         const size_t len = gguf_get_tensor_size(gguf, i);
         if (off > size - data || len > size - data - off || (data + off) % alignment != 0) {
-            return;
+            return nullptr;
         }
         largest = std::max(largest, len);
     }
-    void * base = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fileno(file), 0);
-    if (base == MAP_FAILED) {
-        return;
-    }
-    model.buf_w = ggml_backend_dev_buffer_from_host_ptr(dev, base, size, largest);
-    if (!model.buf_w) {
-        munmap(base, size);
-        return;
-    }
-    model.mapped_weights.reset(base, [size](void * ptr) { munmap(ptr, size); });
+    return ggml_backend_dev_buffer_from_host_ptr(ggml_backend_buft_get_device(buft), base, size, largest);
 }
 #endif
 
@@ -258,7 +263,17 @@ bool t2_model_load(const std::string & path, t2_model & model, t2_vocab & vocab,
     // Parse and load through the same open file, even if its path is replaced.
     std::unique_ptr<FILE, decltype(&fclose)> file(ggml_fopen(path.c_str(), "rb"), fclose);
     FILE * f = file.get();
-    gguf_context * gctx = f ? gguf_init_from_file_ptr(f, gp) : nullptr;
+    gguf_context * gctx = nullptr;
+#if defined(GGML_USE_METAL) && defined(__aarch64__)
+    std::shared_ptr<void> mapping;
+    const size_t mapped_size = f ? map_metal_file(f, buft, mapping) : 0;
+    if (mapping) {
+        gctx = gguf_init_from_buffer(mapping.get(), mapped_size, gp);
+    } else
+#endif
+    if (f) {
+        gctx = gguf_init_from_file_ptr(f, gp);
+    }
     if (!gctx) {
         T2_LOG_ERROR("%s: failed to open %s as a GGUF file\n", __func__, path.c_str());
         return false;
@@ -470,7 +485,14 @@ bool t2_model_load(const std::string & path, t2_model & model, t2_vocab & vocab,
 
     // ---- allocate and read the weights ----
 #if defined(GGML_USE_METAL) && defined(__aarch64__)
-    map_metal_weights(f, gctx, model, buft);
+    if (mapping) {
+        model.buf_w = bind_metal_weights(mapping.get(), mapped_size, gctx, buft);
+        if (model.buf_w) {
+            model.mapped_weights = std::move(mapping);
+        } else {
+            mapping.reset();
+        }
+    }
 #endif
     if (!model.buf_w) {
         model.buf_w = ggml_backend_alloc_ctx_tensors_from_buft(ctx_meta, buft);
