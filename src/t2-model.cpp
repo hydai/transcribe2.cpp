@@ -636,7 +636,6 @@ bool t2_runtime_alloc(t2_runtime & rt, const t2_model & model, int n_seq_max) {
     rt.n_audio_ctx = n_enc_max;
     rt.n_text_ctx  = std::min(hp.max_length, hp.n_dec_ctx);
     rt.n_seq_max   = std::max(1, n_seq_max);
-    rt.n_enc.assign(rt.n_seq_max, 0);
 
     rt.kv_type = GGML_TYPE_F16;
     rt.fa_dec  = rt.flash_attn &&
@@ -652,6 +651,50 @@ bool t2_runtime_alloc(t2_runtime & rt, const t2_model & model, int n_seq_max) {
     if (rt.fa_dec && uses_metal(rt)) {
         rt.kv_align = 32;
     }
+
+    // Registering and clearing a full Metal buffer is costly when an input
+    // only uses a fraction of the batch. Wait for the actual chunk count.
+    if ((!uses_metal(rt) || rt.n_seq_max == 1) && !t2_prepare_kv(rt, model, rt.n_seq_max)) {
+        return false;
+    }
+    rt.sched = ggml_backend_sched_new(rt.backends.data(), nullptr, (int) rt.backends.size(), T2_MAX_NODES, false, true);
+    if (!rt.sched) {
+        T2_LOG_ERROR("%s: failed to create the backend scheduler\n", __func__);
+        return false;
+    }
+    rt.graph_meta.resize(ggml_tensor_overhead() * T2_MAX_NODES + ggml_graph_overhead_custom(T2_MAX_NODES, false));
+    return true;
+}
+
+static void free_kv(t2_runtime & rt) {
+    if (rt.buf_kv) {
+        ggml_backend_buffer_free(rt.buf_kv);
+        rt.buf_kv = nullptr;
+    }
+    if (rt.ctx_kv) {
+        ggml_free(rt.ctx_kv);
+        rt.ctx_kv = nullptr;
+    }
+    rt.cross_k.clear();
+    rt.cross_v.clear();
+    rt.self_k.clear();
+    rt.self_v.clear();
+    rt.n_enc.clear();
+}
+
+bool t2_prepare_kv(t2_runtime & rt, const t2_model & model, int n_seq) {
+    if (n_seq < 0 || n_seq > rt.n_seq_max) {
+        return false;
+    }
+    if (n_seq <= (int) rt.n_enc.size()) {
+        return true;
+    }
+    if (rt.buf_kv) {
+        // No graph from the previous request can be reused after growth.
+        ggml_backend_sched_reset(rt.sched);
+        free_kv(rt);
+    }
+    const auto & hp = model.hp;
     const int audio_rows = GGML_PAD(rt.n_audio_ctx, rt.kv_align);
     const int text_rows  = GGML_PAD(rt.n_text_ctx, rt.kv_align);
 
@@ -661,7 +704,7 @@ bool t2_runtime_alloc(t2_runtime & rt, const t2_model & model, int n_seq_max) {
 
     const int n_cross = hp.dec_head_dim * hp.n_dec_head;
     const int n_self  = hp.dec_head_dim * hp.n_dec_head_kv;
-    const int S       = rt.n_seq_max;
+    const int S       = n_seq;
     for (int il = 0; il < n_layer; ++il) {
         rt.cross_k.push_back(ggml_new_tensor_3d(rt.ctx_kv, rt.kv_type, n_cross, audio_rows, S));
         rt.self_k.push_back(ggml_new_tensor_3d(rt.ctx_kv, rt.kv_type, n_self, text_rows, S));
@@ -682,20 +725,15 @@ bool t2_runtime_alloc(t2_runtime & rt, const t2_model & model, int n_seq_max) {
     rt.buf_kv = ggml_backend_alloc_ctx_tensors_from_buft(rt.ctx_kv, buft);
     if (!rt.buf_kv) {
         T2_LOG_ERROR("%s: failed to allocate the decoder caches\n", __func__);
+        free_kv(rt);
         return false;
     }
     ggml_backend_buffer_clear(rt.buf_kv, 0);
-
-    rt.sched = ggml_backend_sched_new(rt.backends.data(), nullptr, (int) rt.backends.size(), T2_MAX_NODES, false, true);
-    if (!rt.sched) {
-        T2_LOG_ERROR("%s: failed to create the backend scheduler\n", __func__);
-        return false;
-    }
-    rt.graph_meta.resize(ggml_tensor_overhead() * T2_MAX_NODES + ggml_graph_overhead_custom(T2_MAX_NODES, false));
+    rt.n_enc.assign(n_seq, 0);
 
     T2_LOG_INFO("%s: caches: %d sequences x (%d encoder frames, %d decoder positions), %s, %.2f MB; flash "
                 "attention: decoder %s, encoder %s\n",
-                __func__, rt.n_seq_max, rt.n_audio_ctx, rt.n_text_ctx, ggml_type_name(rt.kv_type),
+                __func__, n_seq, rt.n_audio_ctx, rt.n_text_ctx, ggml_type_name(rt.kv_type),
                 ggml_backend_buffer_get_size(rt.buf_kv) / 1e6, rt.fa_dec ? "on" : "off", rt.fa_enc ? "on" : "off");
     return true;
 }
@@ -705,14 +743,7 @@ void t2_runtime_free(t2_runtime & rt) {
         ggml_backend_sched_free(rt.sched);
         rt.sched = nullptr;
     }
-    if (rt.buf_kv) {
-        ggml_backend_buffer_free(rt.buf_kv);
-        rt.buf_kv = nullptr;
-    }
-    if (rt.ctx_kv) {
-        ggml_free(rt.ctx_kv);
-        rt.ctx_kv = nullptr;
-    }
+    free_kv(rt);
     for (ggml_backend_t b : rt.backends) {
         ggml_backend_free(b);
     }
@@ -1154,7 +1185,7 @@ bool t2_encode(t2_runtime & rt, const t2_model & model, const float * mel, int n
     const int64_t t_start = t2_time_us();
     const bool    dump    = t2_dump_dir() != nullptr;
     n_slots = std::max(1, n_slots);
-    if (slot + n_slots > rt.n_seq_max) {
+    if (slot >= 0 && slot + n_slots > (int) rt.n_enc.size()) {
         T2_LOG_ERROR("%s: slots %d..%d out of range\n", __func__, slot, slot + n_slots - 1);
         return false;
     }
@@ -1412,8 +1443,8 @@ bool t2_decode(t2_runtime & rt, const t2_model & model, const int32_t * tokens, 
         T2_LOG_ERROR("%s: decoder context full (%d + %d > %d)\n", __func__, n_past, n_tokens, rt.n_text_ctx);
         return false;
     }
-    if (n_seq < 1 || n_seq > rt.n_seq_max) {
-        T2_LOG_ERROR("%s: %d sequences, capacity %d\n", __func__, n_seq, rt.n_seq_max);
+    if (n_seq < 1 || n_seq > (int) rt.n_enc.size()) {
+        T2_LOG_ERROR("%s: %d sequences, capacity %zu\n", __func__, n_seq, rt.n_enc.size());
         return false;
     }
 
@@ -1499,7 +1530,7 @@ bool t2_kv_reorder(t2_runtime & rt, const t2_model & model, const int32_t * src,
             // contiguous), or the whole slot for the transposed V
             const bool    prefix = kv == 0 || rt.fa_dec;
             const int64_t row    = prefix ? c->ne[0] * n_past : c->ne[0] * c->ne[1];
-            ggml_tensor * rows   = ggml_view_2d(ctx, c, row, rt.n_seq_max, c->nb[2], 0);
+            ggml_tensor * rows   = ggml_view_2d(ctx, c, row, c->ne[2], c->nb[2], 0);
             ggml_tensor * picked = ggml_get_rows(ctx, rows, idx); // [row, n_seq]
             ggml_build_forward_expand(gf, ggml_cpy(ctx, picked, ggml_view_2d(ctx, c, row, n_seq, c->nb[2], 0)));
         }

@@ -149,7 +149,8 @@ static bool transcribe_buffer(t2_stream * st, const std::vector<int32_t> & prefi
     if (n_frames == 0) {
         return true;
     }
-    if (!t2_reserve_stream_encoder(ctx->rt, model, n_frames, align_out, st->reserved_frames) ||
+    if (!t2_prepare_kv(ctx->rt, model, 1) ||
+        !t2_reserve_stream_encoder(ctx->rt, model, n_frames, align_out, st->reserved_frames) ||
         !t2_encode(ctx->rt, model, st->feats.data(), n_frames, align_out, 0, 1, st->enc)) {
         return false;
     }

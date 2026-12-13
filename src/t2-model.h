@@ -178,8 +178,8 @@ struct t2_runtime {
     int                         n_audio_ctx = 0;  // capacity in encoder frames
     int                         n_text_ctx  = 0;  // capacity in decoder positions
     int                         kv_align    = 1;  // physical cache rows per attention tile
-    int                         n_seq_max   = 1;  // decoder batch capacity
-    std::vector<int>            n_enc;            // encoder frames of the chunk in each slot
+    int                         n_seq_max   = 1;  // configured decoder batch limit
+    std::vector<int>            n_enc;            // encoder frames in each allocated KV slot
 
     std::vector<uint8_t> graph_meta;
 
@@ -198,6 +198,9 @@ void t2_model_free(t2_model & model);
 // 3. allocate the decoder caches (for `n_seq_max` parallel sequences) and the scheduler
 bool t2_runtime_alloc(t2_runtime & rt, const t2_model & model, int n_seq_max);
 void t2_runtime_free(t2_runtime & rt);
+
+// Call between transcriptions, before encoding any slots. Growth discards all previous KV rows.
+bool t2_prepare_kv(t2_runtime & rt, const t2_model & model, int n_seq);
 
 // Outputs of the encoder pass needed by the alignment heads (only filled when requested).
 struct t2_encoder_out {

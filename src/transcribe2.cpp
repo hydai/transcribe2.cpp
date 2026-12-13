@@ -581,6 +581,9 @@ static int run(t2_context * ctx, const t2_full_params & params, const float * sa
     const int                n_chunks = (int) chunks.size();
     const int                n_beams  = forced ? 1 : std::max(1, std::min(params.beam_size, ctx->rt.n_seq_max));
     const int                n_batch  = forced ? 1 : std::max(1, ctx->rt.n_seq_max / n_beams);
+    if (!forced && !t2_prepare_kv(ctx->rt, model, std::min(n_chunks, n_batch) * n_beams)) {
+        return -3;
+    }
     if (params.beam_size > ctx->rt.n_seq_max) {
         T2_LOG_WARN("%s: beam size %d limited to the decoder batch capacity %d (t2_context_params.n_batch)\n",
                     __func__, params.beam_size, ctx->rt.n_seq_max);

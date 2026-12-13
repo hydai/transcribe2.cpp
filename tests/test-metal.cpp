@@ -175,6 +175,42 @@ static bool test_greedy_limits(t2_context & ctx) {
     return true;
 }
 
+static bool test_kv_growth(t2_context & ctx) {
+    auto & rt = ctx.rt;
+    auto sized = [&](int slots) {
+        return rt.n_seq_max == 3 && (int) rt.n_enc.size() == slots && rt.buf_kv &&
+               rt.cross_k.front()->ne[2] == slots && rt.self_v.front()->ne[2] == slots;
+    };
+    std::vector<float> pcm(T2_SAMPLE_RATE, 0.01f);
+    auto fp = t2_full_default_params();
+    fp.language = "en";
+    fp.max_length = 12;
+    if (t2_align(&ctx, fp, pcm.data(), (int) pcm.size(), "a") != 0 || rt.buf_kv || !rt.n_enc.empty()) {
+        return false;
+    }
+
+    // A stream can also use a context configured for multiple chunks.
+    auto sp = t2_stream_default_params();
+    sp.language = "en";
+    sp.vad = false;
+    std::unique_ptr<t2_stream, decltype(&t2_stream_free)> stream(t2_stream_init(&ctx, sp), t2_stream_free);
+    if (!stream || t2_stream_feed(stream.get(), pcm.data(), (int) pcm.size()) < 0 ||
+        t2_stream_finish(stream.get()) != 0 || !sized(1)) {
+        return false;
+    }
+    stream.reset();
+
+    // Reorder beams below the configured limit, grow to it and reuse the
+    // largest allocation for a smaller request.
+    for (int beams : { 2, 3, 1 }) {
+        fp.beam_size = beams;
+        if (t2_full(&ctx, fp, pcm.data(), (int) pcm.size()) != 0 || !sized(beams == 2 ? 2 : 3)) {
+            return false;
+        }
+    }
+    return !t2_prepare_kv(rt, ctx.model, 4) && sized(3);
+}
+
 static bool test_stream_reservation(t2_context & ctx) {
     int capacity = 0;
     t2_encoder_out out;
@@ -313,6 +349,10 @@ int main(int argc, char ** argv) {
     }
     if (!test_model_metadata(*ctx, argv[1])) {
         fprintf(stderr, "Model does not match the GGUF file reader\n");
+        return 1;
+    }
+    if (!test_kv_growth(*ctx)) {
+        fprintf(stderr, "Unexpected KV capacity after alignment, streaming or beam search\n");
         return 1;
     }
     std::vector<std::vector<float>> reference(67);
