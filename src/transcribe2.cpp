@@ -457,6 +457,10 @@ static int beam_decode(t2_context * ctx, const std::vector<int32_t> & prompt, in
     int cur_len  = P;
     int n_active = n_chunks; // chunks in the batch: up to the last unfinished one
     std::vector<int32_t> parents(N), tokens(N);
+    // Shared KV reordering does not reset the scheduler. Reuse just one
+    // indexed step per call: beam parents still depend on the CPU scores.
+    t2_decoder_graph step;
+    auto * graph = t2_shared_kv_reorder(rt, model) ? &step : nullptr;
     while (true) {
         const int n_slots = n_active * N;
         std::vector<int32_t> src(n_slots), next(n_slots, eos);
@@ -482,7 +486,7 @@ static int beam_decode(t2_context * ctx, const std::vector<int32_t> & prompt, in
         }
         // the caches hold positions [0, cur_len); the new tokens go to position cur_len
         if (!t2_kv_reorder(rt, model, src.data(), n_active * N, cur_len) ||
-            !t2_decode(rt, model, next.data(), 1, cur_len, n_active * N, logits)) {
+            !t2_decode(rt, model, next.data(), 1, cur_len, n_active * N, logits, graph)) {
             return -1;
         }
         ++cur_len;

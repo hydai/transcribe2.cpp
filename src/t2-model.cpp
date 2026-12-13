@@ -1515,7 +1515,7 @@ bool t2_kv_reorder(t2_runtime & rt, const t2_model & model, const int32_t * src,
         return true;
     }
     const int64_t t_start = t2_time_us();
-    if (rt.kv_align > 1 && model.mapped_weights) {
+    if (t2_shared_kv_reorder(rt, model)) {
         // Metal flash attention stores both K and V prefixes contiguously.
         // The previous decode is synchronous. Shared Metal buffers implement
         // get/set as memcpy, so no additional graph or GPU wait is needed.

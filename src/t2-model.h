@@ -242,8 +242,13 @@ struct t2_decoder_step {
     int           n_cross    = 0;       // encoder frames attended, including padding
 };
 
-// The scheduler and graph_meta are shared. Keep a step graph only for consecutive
-// single-token calls in one greedy loop, with no encoder or KV reorder in between.
+// Shared Metal KV reordering leaves the decoder graph and scheduler intact.
+inline bool t2_shared_kv_reorder(const t2_runtime & rt, const t2_model & model) {
+    return rt.kv_align > 1 && model.mapped_weights;
+}
+
+// The scheduler and graph_meta are shared. Only reuse this graph for consecutive
+// single-token calls in one decode loop with no other graph in between.
 struct t2_decoder_graph {
     std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx{ nullptr, ggml_free };
     ggml_cgraph *        gf = nullptr;

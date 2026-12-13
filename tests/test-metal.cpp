@@ -44,7 +44,8 @@ static bool test_model_metadata(const t2_context & ctx, const char * path) {
            tokens_match("tokenizer.align.tokens", ctx.vocab.align);
 }
 
-static bool run(t2_context & ctx, bool reuse, std::vector<std::vector<float>> & reference, bool lookahead = false) {
+static bool run(t2_context & ctx, bool reuse, std::vector<std::vector<float>> & reference,
+                bool lookahead = false, bool reorder = false) {
     auto & rt = ctx.rt;
     auto & model = ctx.model;
 
@@ -106,6 +107,12 @@ static bool run(t2_context & ctx, bool reuse, std::vector<std::vector<float>> & 
                     fprintf(stderr, "Expected a prediction mismatch at %d\n", past);
                     return false;
                 }
+            }
+        }
+        if (reorder && past && batch > 1) {
+            const int32_t parents[] = { 1, 0, 1 };
+            if (!t2_kv_reorder(rt, model, parents, batch, past)) {
+                return false;
             }
         }
         const bool hit = step.next_pos == past && step.predicted == ids;
@@ -414,5 +421,17 @@ int main(int argc, char ** argv) {
         return 1;
     }
     ggml_backend_buffer_clear(ctx->rt.buf_kv, 0);
-    return run(*ctx, true, reference, true) && test_greedy_limits(*ctx) && test_alignment_progress(*ctx) ? 0 : 1;
+    if (!run(*ctx, true, reference, true) || !test_greedy_limits(*ctx)) {
+        return 1;
+    }
+    if (t2_shared_kv_reorder(ctx->rt, ctx->model)) {
+        // Compare every logit after repeated swaps and duplicated parents.
+        for (bool reuse : { false, true }) {
+            ggml_backend_buffer_clear(ctx->rt.buf_kv, 0);
+            if (!run(*ctx, reuse, reference, false, true)) {
+                return 1;
+            }
+        }
+    }
+    return test_alignment_progress(*ctx) ? 0 : 1;
 }
