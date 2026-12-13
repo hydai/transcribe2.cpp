@@ -252,7 +252,7 @@ inline bool t2_shared_kv_reorder(const t2_runtime & rt, const t2_model & model) 
 struct t2_decoder_graph {
     std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx{ nullptr, ggml_free };
     ggml_cgraph *        gf = nullptr;
-    static constexpr int max_steps = 4;
+    static constexpr int max_steps = 5;
     t2_decoder_step      steps[max_steps];
     int                  n_steps = 0;
     int                  next_step = 0;

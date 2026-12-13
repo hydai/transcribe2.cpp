@@ -170,19 +170,25 @@ static bool test_greedy_limits(t2_context & ctx) {
         return false;
     }
     std::vector<std::vector<int32_t>> full, limited;
-    if (t2_greedy_decode(&ctx, prompt, (int) prompt.size() + 6, 3, { false, false, false }, full) != 0) {
-        return false;
-    }
-    for (int n : { 1, 2, 3, 4, 5 }) {
-        if (t2_greedy_decode(&ctx, prompt, (int) prompt.size() + n, 3, { false, true, false }, limited) != 0 ||
-            !limited[1].empty()) {
+    const int limit = t2_decoder_graph::max_steps + 2;
+    for (int slots : { 1, 3 }) {
+        std::vector<bool> skip(slots, false);
+        if (t2_greedy_decode(&ctx, prompt, (int) prompt.size() + limit, slots, skip, full) != 0) {
             return false;
         }
-        for (int i : { 0, 2 }) {
-            const size_t count = std::min((size_t) n, full[i].size());
-            if (limited[i].size() != count || !std::equal(limited[i].begin(), limited[i].end(), full[i].begin())) {
-                fprintf(stderr, "Unexpected continuation for slot %d at limit %d\n", i, n);
+        if (slots == 3) {
+            skip[1] = true;
+        }
+        for (int n = 1; n < limit; ++n) {
+            if (t2_greedy_decode(&ctx, prompt, (int) prompt.size() + n, slots, skip, limited) != 0) {
                 return false;
+            }
+            for (int i = 0; i < slots; ++i) {
+                const size_t count = skip[i] ? 0 : std::min((size_t) n, full[i].size());
+                if (limited[i].size() != count || !std::equal(limited[i].begin(), limited[i].end(), full[i].begin())) {
+                    fprintf(stderr, "Unexpected continuation for slot %d at limit %d\n", i, n);
+                    return false;
+                }
             }
         }
     }
