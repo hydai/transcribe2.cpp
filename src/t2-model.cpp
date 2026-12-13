@@ -1039,6 +1039,43 @@ static bool build_encoder(ggml_context * ctx, const t2_runtime & rt, const t2_mo
     return true;
 }
 
+bool t2_reserve_stream_encoder(t2_runtime & rt, const t2_model & model, int n_frames, int align_outputs, int & capacity) {
+    if (n_frames <= capacity || !uses_metal(rt) || t2_dump_dir()) {
+        return true;
+    }
+
+    // A growing window can otherwise replace the Metal compute buffer at
+    // every update. Only size the scheduler here. Always encode the actual
+    // frames, without changing padding, attention or timestamps.
+    const auto & hp = model.hp;
+    const int limit = (int) std::ceil(hp.max_clip_s * hp.mel.sample_rate / hp.mel.hop_length);
+    const int target = std::min(GGML_PAD(n_frames, 256), limit);
+    if (target <= n_frames) {
+        capacity = n_frames;
+        return true;
+    }
+    const int64_t start = t2_time_us();
+    auto reserve = [&](int frames) {
+        ggml_backend_sched_reset(rt.sched);
+        std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx(
+            ggml_init({ rt.graph_meta.size(), rt.graph_meta.data(), true }), ggml_free);
+        enc_graph g;
+        return build_encoder(ctx.get(), rt, model, frames, align_outputs, 0, 1, false, 0, false, g) &&
+               ggml_backend_sched_reserve(rt.sched, g.gf);
+    };
+    if (reserve(target)) {
+        capacity = target;
+    } else {
+        // Retry with just the current window if there is no room to grow.
+        if (!reserve(n_frames)) {
+            return false;
+        }
+        capacity = n_frames;
+    }
+    rt.t_encode_us += t2_time_us() - start;
+    return true;
+}
+
 // Streaming reuses the encoder output across updates. Keep its storage
 // as the window grows instead of clearing and allocating all CTC scores.
 static void read_tensor(ggml_tensor * t, std::vector<float> & v) {

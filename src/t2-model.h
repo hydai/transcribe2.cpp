@@ -215,6 +215,9 @@ enum t2_align_outputs {
     T2_ALIGN_OUT_BOUNDARY = 2, // implies CTC
 };
 
+// Grow the streaming encoder's Metal scratch space in blocks of mel frames.
+bool t2_reserve_stream_encoder(t2_runtime & rt, const t2_model & model, int n_frames, int align_outputs, int & capacity);
+
 // Run the encoder on [n_frames][n_mels] features: fills the cross-attention K/V of the decoder slots
 // [slot, slot + n_slots) (unless slot < 0) and, optionally, the alignment head logits.
 // Metal may call prepare_next on this thread after copying mel and submitting the graph.

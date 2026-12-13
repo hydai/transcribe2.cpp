@@ -175,6 +175,30 @@ static bool test_greedy_limits(t2_context & ctx) {
     return true;
 }
 
+static bool test_stream_reservation(t2_context & ctx) {
+    int capacity = 0;
+    t2_encoder_out out;
+    const int windows[][2] = { { 127, 256 }, { 256, 256 }, { 257, 512 }, { 83, 512 } };
+    for (const auto & [frames, expected_capacity] : windows) {
+        std::vector<float> mel((size_t) frames * ctx.model.hp.n_mels);
+        for (size_t i = 0; i < mel.size(); ++i) {
+            mel[i] = ((int) (i % 37) - 18) / 16.0f;
+        }
+        t2_encoder_out ref;
+        if (!t2_encode(ctx.rt, ctx.model, mel.data(), frames, T2_ALIGN_OUT_BOUNDARY, 0, 1, ref) ||
+            !t2_reserve_stream_encoder(ctx.rt, ctx.model, frames, T2_ALIGN_OUT_BOUNDARY, capacity) ||
+            capacity != expected_capacity ||
+            !t2_encode(ctx.rt, ctx.model, mel.data(), frames, T2_ALIGN_OUT_BOUNDARY, 0, 1, out) ||
+            out.n_mel != frames || out.n_enc != ref.n_enc || out.ctc_logits != ref.ctc_logits ||
+            out.bnd_logits != ref.bnd_logits) {
+            fprintf(stderr, "Streaming encoder mismatch at %d frames (capacity %d, expected %d)\n",
+                    frames, capacity, expected_capacity);
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool test_ctc_rows(t2_context & ctx) {
     const int frames = 273;
     const int vocab = ctx.model.hp.n_ctc_vocab;
@@ -292,7 +316,7 @@ int main(int argc, char ** argv) {
         return 1;
     }
     std::vector<std::vector<float>> reference(67);
-    if (!test_ctc_rows(*ctx) || !run(*ctx, false, reference)) {
+    if (!test_stream_reservation(*ctx) || !test_ctc_rows(*ctx) || !run(*ctx, false, reference)) {
         return 1;
     }
     // Stale rows from the reference run could conceal a missed indexed write.
