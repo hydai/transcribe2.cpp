@@ -288,7 +288,11 @@ int t2_compute_features(const t2_mel_config & cfg, const float * mel_filters, co
             x[i] += cfg.dither * noise[i];
         }
     }
-    std::vector<float> y((size_t) n_samples);
+    // Pad after pre-emphasis so each centered frame is a contiguous span,
+    // including the frames that extend past either end of the signal.
+    const int pad = n_fft / 2;
+    std::vector<float> padded((size_t) n_samples + 2 * pad, 0.0f);
+    float * y = padded.data() + pad;
     y[0] = x[0];
     for (int64_t i = 1; i < n_samples; ++i) {
         y[i] = x[i] - cfg.preemphasis * x[i - 1];
@@ -323,12 +327,9 @@ int t2_compute_features(const t2_mel_config & cfg, const float * mel_filters, co
         std::vector<std::complex<double>> buf(n_fft);
         std::vector<float> power(n_freq);
         for (int64_t f = f0; f < f1; ++f) {
-            // center=True: frame f starts at f*hop - n_fft/2 in the signal (zero padded)
-            const int64_t start = f * hop - n_fft / 2;
+            const float * frame = padded.data() + f * hop;
             for (int k = 0; k < n_fft; ++k) {
-                const int64_t i = start + k;
-                const double  v = (i >= 0 && i < n_samples) ? (double) y[i] : 0.0;
-                buf[k] = { v * win[k], 0.0 };
+                buf[k] = { frame[k] * win[k], 0.0 };
             }
             if (is_pow2(n_fft)) {
                 plan.run_real(buf.data());

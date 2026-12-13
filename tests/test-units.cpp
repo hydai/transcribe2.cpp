@@ -205,6 +205,37 @@ static void test_mel_real_fft() {
     }
 }
 
+static void test_mel_center_padding() {
+    t2_mel_config cfg;
+    cfg.win_length = 6;
+    cfg.hop_length = cfg.n_mels = 1;
+    cfg.preemphasis = 0.5f;
+    cfg.log_guard = 1.0f;
+    // After pre-emphasis only samples 0 and 3 are nonzero, both equal to 1.
+    // The centered window sees weights (4,0), (3,6), (2,5) and (1,4).
+    const float pcm[]     = { 1, 0.5f, 0.25f, 1.125f, 0.5625f };
+    const float window[]  = { 1, 2, 3, 4, 5, 6 };
+    const float filters[] = { 1, 0, 0, 0, 0 }; // DC
+    const double log_power[] = { std::log(17.0), std::log(82.0), std::log(50.0), std::log(26.0) };
+    double mean = 0.0, sum_sq = 0.0;
+    for (double x : log_power) {
+        mean += x / 4;
+        sum_sq += x * x;
+    }
+    const double den = std::sqrt((sum_sq - 4 * mean * mean) / 3) + cfg.norm_eps;
+    for (int n : { 8, 9 }) {
+        cfg.n_fft = n;
+        std::vector<float> mel;
+        CHECK(t2_compute_features(cfg, filters, window, pcm, n - 4, false, 1, mel) == 4);
+        CHECK(mel.size() == 4);
+        if (mel.size() == 4) {
+            for (int f = 0; f < 4; ++f) {
+                CHECK(std::fabs(mel[f] - (log_power[f] - mean) / den) < 1e-5);
+            }
+        }
+    }
+}
+
 static void test_mel_parallel_frames() {
     t2_mel_config cfg;
     cfg.n_mels = 3;
@@ -606,6 +637,7 @@ int main() {
     test_vad();
     test_torch_randn();
     test_mel_real_fft();
+    test_mel_center_padding();
     test_mel_parallel_frames();
     test_unicode();
     test_ctc_align();
