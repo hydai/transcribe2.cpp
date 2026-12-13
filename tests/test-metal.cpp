@@ -211,6 +211,54 @@ static bool test_kv_growth(t2_context & ctx) {
     return !t2_prepare_kv(rt, ctx.model, 4) && sized(3);
 }
 
+static bool test_kv_reorder(t2_context & ctx) {
+    auto & rt = ctx.rt;
+    // Check the active prefix, the following rows, and any dropped slot.
+    // The last case still reads a parent outside the new active batch.
+    struct reorder {
+        int past, count;
+        int32_t src[3];
+    };
+    const reorder cases[] = {
+        { 0, 3, { 2, 0, 1 } }, { 6, 3, { 0, 1, 2 } }, { 31, 3, { 1, 0, 2 } },
+        { 32, 3, { 2, 0, 1 } }, { 33, 3, { 1, 1, 1 } }, { 65, 2, { 2, 0, 0 } },
+    };
+    const size_t width = rt.self_k[0]->ne[0];
+    const size_t size = 66 * width;
+    std::vector<ggml_fp16_t> before(3 * size), after(size);
+    for (size_t i = 0; i < before.size(); ++i) {
+        before[i] = ggml_fp32_to_fp16((float) (i % 1021));
+    }
+    for (const auto & test : cases) {
+        for (const auto * cache : { &rt.self_k, &rt.self_v }) {
+            for (auto * c : *cache) {
+                for (int s = 0; s < 3; ++s) {
+                    ggml_backend_tensor_set(c, before.data() + s * size, s * c->nb[2], size * sizeof(ggml_fp16_t));
+                }
+            }
+        }
+        if (!t2_kv_reorder(rt, ctx.model, test.src, test.count, test.past)) {
+            return false;
+        }
+        for (const auto * cache : { &rt.self_k, &rt.self_v }) {
+            for (auto * c : *cache) {
+                for (int s = 0; s < 3; ++s) {
+                    ggml_backend_tensor_get(c, after.data(), s * c->nb[2], size * sizeof(ggml_fp16_t));
+                    for (size_t i = 0; i < size; ++i) {
+                        const int parent = s < test.count && i < width * test.past ? test.src[s] : s;
+                        if (after[i] != before[parent * size + i]) {
+                            fprintf(stderr, "KV mismatch in %s at past %d slot %d index %zu\n", c->name, test.past, s, i);
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ggml_backend_buffer_clear(rt.buf_kv, 0);
+    return true;
+}
+
 static bool test_stream_reservation(t2_context & ctx) {
     int capacity = 0;
     t2_encoder_out out;
@@ -356,7 +404,8 @@ int main(int argc, char ** argv) {
         return 1;
     }
     std::vector<std::vector<float>> reference(67);
-    if (!test_stream_reservation(*ctx) || !test_ctc_rows(*ctx) || !run(*ctx, false, reference)) {
+    if (!test_kv_reorder(*ctx) || !test_stream_reservation(*ctx) || !test_ctc_rows(*ctx) ||
+        !run(*ctx, false, reference)) {
         return 1;
     }
     // Stale rows from the reference run could conceal a missed indexed write.

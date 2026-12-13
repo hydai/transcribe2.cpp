@@ -1515,6 +1515,32 @@ bool t2_kv_reorder(t2_runtime & rt, const t2_model & model, const int32_t * src,
         return true;
     }
     const int64_t t_start = t2_time_us();
+    if (rt.kv_align > 1 && model.mapped_weights) {
+        // Metal flash attention stores both K and V prefixes contiguously.
+        // The previous decode is synchronous. Shared Metal buffers implement
+        // get/set as memcpy, so no additional graph or GPU wait is needed.
+        const size_t bytes = rt.self_k[0]->nb[1] * n_past;
+        std::vector<uint8_t> scratch(bytes * n_seq);
+        for (int il = 0; il < model.hp.n_dec_layer; ++il) {
+            for (auto * c : { rt.self_k[il], rt.self_v[il] }) {
+                // Read every moving slot before writing any of them. Parents
+                // can be repeated, swapped, or part of a longer cycle.
+                for (int s = 0; s < n_seq; ++s) {
+                    if (src[s] != s) {
+                        ggml_backend_tensor_get(c, scratch.data() + s * bytes, src[s] * c->nb[2], bytes);
+                    }
+                }
+                for (int s = 0; s < n_seq; ++s) {
+                    if (src[s] != s) {
+                        ggml_backend_tensor_set(c, scratch.data() + s * bytes, s * c->nb[2], bytes);
+                    }
+                }
+            }
+        }
+        rt.t_decode_us += t2_time_us() - t_start;
+        return true;
+    }
+
     ggml_init_params ip  = { rt.graph_meta.size(), rt.graph_meta.data(), true };
     ggml_context *   ctx = ggml_init(ip);
     ggml_cgraph *    gf  = ggml_new_graph_custom(ctx, T2_MAX_NODES, false);
