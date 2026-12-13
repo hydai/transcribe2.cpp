@@ -81,13 +81,13 @@ static bool run(t2_context & ctx, bool reuse, std::vector<std::vector<float>> & 
         }
     }
 
-    // Exercise both sides of the 32- and 64-row tile boundaries. Drop slots
+    // Exercise the 32-row tiles and the 128-row graph boundary. Drop slots
     // inside tiles, including the longest encoder sequence at position 40.
     t2_decoder_graph step;
     std::vector<float> logits;
     int hits = 0;
     int pending = 0;
-    for (int past = 0; past < 67; ) {
+    for (int past = 0; past < (int) reference.size(); ) {
         const int n = past == 0 ? 6 : 1;
         const int batch = past < 17 ? 3 : past < 40 ? 2 : 1;
         std::vector<int32_t> ids(n * batch);
@@ -100,8 +100,8 @@ static bool run(t2_context & ctx, bool reuse, std::vector<std::vector<float>> & 
                 ids[i] = t2_greedy_token(row, model.hp.n_vocab);
             }
             // Reject the second step, then the last step of the new graph.
-            // All later logits must reflect the overwritten KV rows.
-            if (past == 7 || past == 6 + t2_decoder_graph::max_steps) {
+            // Force a restart just before the graph grows past 128 rows.
+            if (past == 7 || past == 6 + t2_decoder_graph::max_steps || past == 127) {
                 ids[0] = (ids[0] + 1) % model.hp.n_vocab;
                 if (lookahead && (step.next_pos != past || step.predicted == ids)) {
                     fprintf(stderr, "Expected a prediction mismatch at %d\n", past);
@@ -116,13 +116,20 @@ static bool run(t2_context & ctx, bool reuse, std::vector<std::vector<float>> & 
             }
         }
         const bool hit = step.next_pos == past && step.predicted == ids;
-        const int remaining = lookahead ? 67 - past : 1;
+        const int remaining = lookahead ? (int) reference.size() - past : 1;
         if (!t2_decode(rt, model, ids.data(), n, past, batch, logits, reuse && past ? &step : nullptr, remaining)) {
             return false;
         }
         if (lookahead && past) {
             if (!hit) {
-                pending = std::min({ remaining, t2_decoder_graph::max_steps, rt.kv_align - past % rt.kv_align });
+                pending = std::min(remaining, t2_decoder_graph::max_steps);
+                const int rows = past + pending <= 128 ? 128 : GGML_PAD(rt.n_text_ctx, rt.kv_align);
+                for (int j = 0; j < step.n_steps; ++j) {
+                    if (!step.steps[j].mask || step.steps[j].mask->ne[0] != rows) {
+                        fprintf(stderr, "Unexpected mask width at %d, step %d\n", past, j);
+                        return false;
+                    }
+                }
             }
             --pending;
             if (pending != step.n_steps - step.next_step || step.next_pos != (pending ? past + 1 : -1)) {
@@ -410,7 +417,7 @@ int main(int argc, char ** argv) {
         fprintf(stderr, "Unexpected KV capacity after alignment, streaming or beam search\n");
         return 1;
     }
-    std::vector<std::vector<float>> reference(67);
+    std::vector<std::vector<float>> reference(131);
     if (!test_kv_reorder(*ctx) || !test_stream_reservation(*ctx) || !test_ctc_rows(*ctx) ||
         !run(*ctx, false, reference)) {
         return 1;
@@ -421,9 +428,13 @@ int main(int argc, char ** argv) {
         return 1;
     }
     ggml_backend_buffer_clear(ctx->rt.buf_kv, 0);
+    // Limit the context to 131 positions so the last group must stop at 160 rows.
+    const int capacity = ctx->rt.n_text_ctx;
+    ctx->rt.n_text_ctx = (int) reference.size();
     if (!run(*ctx, true, reference, true) || !test_greedy_limits(*ctx)) {
         return 1;
     }
+    ctx->rt.n_text_ctx = capacity;
     if (t2_shared_kv_reorder(ctx->rt, ctx->model)) {
         // Compare every logit after repeated swaps and duplicated parents.
         for (bool reuse : { false, true }) {

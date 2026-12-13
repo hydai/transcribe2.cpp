@@ -1263,7 +1263,7 @@ bool t2_encode(t2_runtime & rt, const t2_model & model, const float * mel, int n
 // ===========================================================================
 
 static void build_decoder(ggml_context * ctx, const t2_runtime & rt, const t2_model & model, int n_tokens, int n_past,
-                          int n_seq, bool indexed, ggml_cgraph * gf, t2_decoder_step & g,
+                          int n_seq, int n_kv, bool indexed, ggml_cgraph * gf, t2_decoder_step & g,
                           const t2_decoder_step * prev = nullptr) {
     const auto & hp    = model.hp;
     const int    hd    = hp.dec_head_dim;
@@ -1271,7 +1271,6 @@ static void build_decoder(ggml_context * ctx, const t2_runtime & rt, const t2_mo
     const int    Hkv   = hp.n_dec_head_kv;
     const float  eps   = hp.dec_eps;
     const float  scale = 1.0f / std::sqrt((float) hd);
-    const int    n_kv  = GGML_PAD(n_past + n_tokens, rt.kv_align);
     const bool   fa    = rt.fa_dec;
     const size_t es    = sizeof(float);
     const int    nt    = n_tokens * n_seq;
@@ -1457,10 +1456,14 @@ bool t2_decode(t2_runtime & rt, const t2_model & model, const int32_t * tokens, 
                      std::equal(g.predicted.begin(), g.predicted.end(), tokens);
     const int current = hit ? g.next_step : 0;
     if (!hit) {
-        const int n_kv = GGML_PAD(n_past + n_tokens, rt.kv_align);
         const int count = indexed && steps_left > 1 && model.hp.n_vocab <= (1 << 24)
-            ? std::min({ t2_decoder_graph::max_steps, steps_left, n_kv - n_past, rt.n_text_ctx - n_past })
+            ? std::min({ t2_decoder_graph::max_steps, steps_left, rt.n_text_ctx - n_past })
             : 1;
+        // Reuse a multi-step Metal graph across four KV tiles. Size every
+        // step for the last write and mask future rows until they are used.
+        const int align = count > 1 ? 4 * rt.kv_align : rt.kv_align;
+        const int n_kv = std::min(GGML_PAD(n_past + n_tokens + count - 1, align),
+                                  GGML_PAD(rt.n_text_ctx, rt.kv_align));
         if (!g.gf || g.n_steps != count || g.steps[0].ids->ne[0] != n_seq ||
             !g.steps[0].mask || g.steps[0].mask->ne[0] != n_kv) {
             ggml_backend_sched_reset(rt.sched);
@@ -1469,7 +1472,7 @@ bool t2_decode(t2_runtime & rt, const t2_model & model, const int32_t * tokens, 
             g.gf = ggml_new_graph_custom(g.ctx.get(), T2_MAX_NODES, false);
             g.n_steps = count;
             for (int i = 0; i < count; ++i) {
-                build_decoder(g.ctx.get(), rt, model, n_tokens, n_past + i, n_seq, indexed, g.gf,
+                build_decoder(g.ctx.get(), rt, model, n_tokens, n_past + i, n_seq, n_kv, indexed, g.gf,
                               g.steps[i], i ? &g.steps[i - 1] : nullptr);
             }
             if (!ggml_backend_sched_alloc_graph(rt.sched, g.gf)) {
