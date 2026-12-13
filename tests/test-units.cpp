@@ -236,6 +236,27 @@ static void test_mel_center_padding() {
     }
 }
 
+static void test_mel_dither() {
+    t2_mel_config cfg;
+    cfg.n_fft = cfg.win_length = 8;
+    cfg.hop_length = 3;
+    cfg.n_mels = 1;
+    cfg.dither = 1.0f / 64; // exact scaling even when multiply-add is fused
+    const float window[]  = { 1, 1, 1, 1, 1, 1, 1, 1 };
+    const float filters[] = { 1, 0, 1, 0, 1 };
+    for (int n : { 15, 16, 17, 37 }) {
+        std::vector<float> pcm(n), dithered(n), expected, actual;
+        t2_torch_randn(n, n, dithered.data());
+        for (int i = 0; i < n; ++i) {
+            pcm[i] = (i % 5 - 2) / 8.0f;
+            dithered[i] = pcm[i] + cfg.dither * dithered[i];
+        }
+        CHECK(t2_compute_features(cfg, filters, window, dithered.data(), n, false, 1, expected) == n / 3);
+        CHECK(t2_compute_features(cfg, filters, window, pcm.data(), n, true, 1, actual) == n / 3);
+        CHECK(actual == expected);
+    }
+}
+
 static void test_mel_parallel_frames() {
     t2_mel_config cfg;
     cfg.n_mels = 3;
@@ -638,6 +659,7 @@ int main() {
     test_torch_randn();
     test_mel_real_fft();
     test_mel_center_padding();
+    test_mel_dither();
     test_mel_parallel_frames();
     test_unicode();
     test_ctc_align();

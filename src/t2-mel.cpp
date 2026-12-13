@@ -288,13 +288,15 @@ int t2_compute_features(const t2_mel_config & cfg, const float * mel_filters, co
     }
 
     // dither + pre-emphasis, in float32 exactly as transformers does
-    std::vector<float> x(pcm, pcm + n_samples);
+    const float * x = pcm;
+    std::vector<float> dithered;
     if (dither && cfg.dither > 0.0f) {
-        std::vector<float> noise((size_t) n_samples);
-        t2_torch_randn((uint64_t) n_samples, n_samples, noise.data(), n_threads);
+        dithered.resize((size_t) n_samples);
+        t2_torch_randn((uint64_t) n_samples, n_samples, dithered.data(), n_threads);
         for (int64_t i = 0; i < n_samples; ++i) {
-            x[i] += cfg.dither * noise[i];
+            dithered[i] = pcm[i] + cfg.dither * dithered[i];
         }
+        x = dithered.data();
     }
     // Pad after pre-emphasis so each centered frame is a contiguous span,
     // including the frames that extend past either end of the signal.
