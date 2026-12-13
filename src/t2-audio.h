@@ -17,8 +17,9 @@ bool t2_read_audio_ffmpeg(const std::string & path, int sample_rate, std::vector
 // Band-limited (windowed-sinc) resampling.
 std::vector<float> t2_resample(const std::vector<float> & in, int sr_in, int sr_out);
 
-// Load any supported file as mono float at `sample_rate`.
-bool t2_load_audio(const std::string & path, int sample_rate, std::vector<float> & mono, std::string & err);
+// Return mono float samples at the requested rate, or nullptr on error.
+// Release the returned buffer with t2_free_audio().
+float * t2_load_audio(const std::string & path, int sample_rate, int & n_samples, std::string & err);
 
 struct t2_chunk {
     int64_t start; // first sample

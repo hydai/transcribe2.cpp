@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -163,7 +164,9 @@ static void decode_wav_frames(const uint8_t * data, size_t n_frames, float * mon
     }
 }
 
-bool t2_read_wav(const std::string & path, std::vector<float> & mono, int & sample_rate, std::string & err) {
+// Choose the destination once the WAV header tells us the rate and length.
+template<typename Allocate>
+static bool read_wav(const std::string & path, std::string & err, Allocate allocate) {
     std::unique_ptr<FILE, decltype(&fclose)> file(fopen(path.c_str(), "rb"), fclose);
     FILE * f = file.get();
     if (!f) {
@@ -250,8 +253,11 @@ bool t2_read_wav(const std::string & path, std::vector<float> & mono, int & samp
     }
     const size_t n_frames = data_size / frame;
 
-    mono.assign(n_frames, 0.0f);
-    sample_rate = (int) rate;
+    float * mono = allocate(n_frames, (int) rate);
+    if (n_frames && !mono) {
+        err = "cannot allocate WAV samples";
+        return false;
+    }
     for (size_t i = 0; i < n_frames;) {
         // Restart at the first undecoded frame, including any partial one.
         const size_t offset = data_pos + i * frame;
@@ -261,10 +267,18 @@ bool t2_read_wav(const std::string & path, std::vector<float> & mono, int & samp
             return false;
         }
         const size_t n = std::min(n_frames - i, (end - offset) / frame);
-        decode_wav_frames(data, n, mono.data() + i, is_pcm, channels, bits, frame);
+        decode_wav_frames(data, n, mono + i, is_pcm, channels, bits, frame);
         i += n;
     }
     return true;
+}
+
+bool t2_read_wav(const std::string & path, std::vector<float> & mono, int & sample_rate, std::string & err) {
+    return read_wav(path, err, [&](size_t n, int rate) {
+        sample_rate = rate;
+        mono.resize(n);
+        return mono.data();
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -477,28 +491,61 @@ std::vector<float> t2_resample(const std::vector<float> & in, int sr_in, int sr_
     return out;
 }
 
-bool t2_load_audio(const std::string & path, int sample_rate, std::vector<float> & mono, std::string & err) {
+static float * alloc_samples(size_t n) {
+    if (n > (size_t) std::numeric_limits<int>::max() || n > SIZE_MAX / sizeof(float)) return nullptr;
+    return (float *) std::malloc(sizeof(float) * std::max<size_t>(1, n));
+}
+
+float * t2_load_audio(const std::string & path, int sample_rate, int & n_samples, std::string & err) {
     if (FILE * f = fopen(path.c_str(), "rb")) {
         fclose(f);
     } else {
         err = "cannot open " + path;
-        return false;
+        return nullptr;
     }
+    std::vector<float> mono;
+    std::unique_ptr<float, decltype(&std::free)> pcm(nullptr, std::free);
+    size_t count = 0;
     int sr = 0;
     std::string err_wav;
-    if (t2_read_wav(path, mono, sr, err_wav)) {
-        if (sr != sample_rate) {
-            T2_LOG_INFO("%s: resampling %s from %d Hz to %d Hz\n", __func__, path.c_str(), sr, sample_rate);
-            mono = t2_resample(mono, sr, sample_rate);
+    const bool ok = read_wav(path, err_wav, [&](size_t n, int rate) {
+        sr = rate;
+        if (sr == sample_rate) {
+            // Decode directly into the buffer returned by t2_load_audio_file.
+            count = n;
+            pcm.reset(alloc_samples(n));
+            return pcm.get();
         }
-        return true;
+        mono.resize(n);
+        return mono.data();
+    });
+    if (sr == sample_rate && !pcm) {
+        err = "cannot allocate WAV samples";
+        return nullptr;
     }
-    std::string err_ff;
-    if (t2_read_audio_ffmpeg(path, sample_rate, mono, err_ff)) {
-        return true;
+    if (ok && pcm) {
+        n_samples = (int) count;
+        return pcm.release();
     }
-    err = "failed to read " + path + ": " + err_wav + "; " + err_ff;
-    return false;
+    if (ok) {
+        T2_LOG_INFO("%s: resampling %s from %d Hz to %d Hz\n", __func__, path.c_str(), sr, sample_rate);
+        mono = t2_resample(mono, sr, sample_rate);
+    } else {
+        pcm.reset();
+        std::string err_ff;
+        if (!t2_read_audio_ffmpeg(path, sample_rate, mono, err_ff)) {
+            err = "failed to read " + path + ": " + err_wav + "; " + err_ff;
+            return nullptr;
+        }
+    }
+    pcm.reset(alloc_samples(mono.size()));
+    if (!pcm) {
+        err = "cannot allocate audio samples";
+        return nullptr;
+    }
+    if (!mono.empty()) memcpy(pcm.get(), mono.data(), sizeof(float) * mono.size());
+    n_samples = (int) mono.size();
+    return pcm.release();
 }
 
 // ---------------------------------------------------------------------------

@@ -888,18 +888,13 @@ int t2_load_audio_file(const char * path, float ** samples, int * n_samples) {
     if (!path || !samples || !n_samples) {
         return -1;
     }
-    std::vector<float> pcm;
     std::string err;
-    if (!t2_load_audio(path, T2_SAMPLE_RATE, pcm, err)) {
+    float * pcm = t2_load_audio(path, T2_SAMPLE_RATE, *n_samples, err);
+    if (!pcm) {
         T2_LOG_ERROR("%s\n", err.c_str());
         return -1;
     }
-    *samples = (float *) malloc(sizeof(float) * std::max<size_t>(1, pcm.size()));
-    if (!*samples) {
-        return -1;
-    }
-    memcpy(*samples, pcm.data(), sizeof(float) * pcm.size());
-    *n_samples = (int) pcm.size();
+    *samples = pcm;
     return 0;
 }
 

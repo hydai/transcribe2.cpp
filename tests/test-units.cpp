@@ -8,6 +8,7 @@
 #include "t2-mel.h"
 #include "t2-unicode.h"
 #include "t2-vad.h"
+#include "transcribe2.h"
 
 #include <algorithm>
 #include <cmath>
@@ -330,7 +331,7 @@ static void test_split_audio() {
     CHECK(!chunked && one.size() == 1);
 }
 
-static void check_wav(const uint8_t * wav, size_t size, const std::vector<float> & expected) {
+static void check_wav(const uint8_t * wav, size_t size, const std::vector<float> & expected, bool valid = true) {
     const char * path = "test-units-pcm.wav";
     FILE * f = fopen(path, "wbx");
     CHECK(f != nullptr);
@@ -341,10 +342,19 @@ static void check_wav(const uint8_t * wav, size_t size, const std::vector<float>
     std::string err;
     int sr = 0;
     const bool ok = t2_read_wav(path, mono, sr, err);
+    CHECK(ok == valid);
+    if (ok) {
+        auto matches = [&](const float * data, size_t n) {
+            return n == expected.size() && (!n || memcmp(data, expected.data(), n * sizeof(float)) == 0);
+        };
+        CHECK(sr == 16000 && matches(mono.data(), mono.size()));
+        int count = -1;
+        float * samples = nullptr;
+        CHECK(t2_load_audio_file(path, &samples, &count) == 0);
+        CHECK(samples && count >= 0 && matches(samples, (size_t) count));
+        t2_free_audio(samples);
+    }
     CHECK(std::remove(path) == 0);
-    CHECK(ok == !expected.empty());
-    if (ok) CHECK(sr == 16000 && mono.size() == expected.size() &&
-                  memcmp(mono.data(), expected.data(), mono.size() * sizeof(float)) == 0);
 }
 
 static void write_u32(uint8_t * dst, uint32_t x) {
@@ -361,17 +371,17 @@ static void test_wav_pcm16() {
         'd','a','t','a', 12,0,0,0,
         0,0x80, 0xff,0x7f, 0,0x80, 0,0x80, 0xff,0x7f, 0xff,0x7f
     };
-    auto check = [&](int channels, int frame, const std::vector<float> & expected) {
+    auto check = [&](int channels, int frame, const std::vector<float> & expected, bool valid = true) {
         wav[22] = (uint8_t) channels;
         wav[29] = (uint8_t) (16000 * frame >> 8);
         wav[32] = (uint8_t) frame;
-        check_wav(wav, sizeof(wav), expected);
+        check_wav(wav, sizeof(wav), expected, valid);
     };
     const float hi = 32767.0f / 32768.0f;
     check(1, 2, { -1, hi, -1, -1, hi, hi });
     check(2, 4, { -1.0f / 65536.0f, -1, hi });
     check(1, 4, { -1, -1, hi });
-    check(2, 2, {}); // too few bytes per frame
+    check(2, 2, {}, false); // too few bytes per frame
 }
 
 static void test_wav_pcm24() {
@@ -414,7 +424,7 @@ static void test_wav32() {
                               0x7fffffff, 0x7fffffff, 0x00000000, 0x80000000 };
     for (int format : { 1, 3 }) {
         for (int channels : { 1, 2, 3 }) {
-            for (int frames : { 1, 3, 4, 5, 8, 17 }) {
+            for (int frames : { 0, 1, 3, 4, 5, 8, 17 }) {
                 const int stride = channels * 4;
                 std::vector<uint8_t> wav = {
                     'R','I','F','F', 0,0,0,0, 'W','A','V','E', 'f','m','t',' ', 16,0,0,0,
