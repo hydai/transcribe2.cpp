@@ -495,8 +495,9 @@ static void test_wav_blocks() {
 static void test_wav_resample() {
     // Compare the public loader with decoding and resampling in memory.
     // Include a zero-length result, upsampling and a partial final frame.
-    for (int rate : { 8000, 44100, 48000 }) {
-        for (int frames : { 0, 1, 97, 7001 }) {
+    for (int rate : { 8000, 44100, 48000, 192000 }) {
+        // Cross the 768 KiB read boundary and vDSP block/worker boundaries.
+        for (int frames : { 0, 1, 97, 7001, 196608, 196609, 393217 }) {
             std::vector<uint8_t> wav = {
                 'R','I','F','F', 0,0,0,0, 'W','A','V','E', 'f','m','t',' ', 16,0,0,0,
                 1,0, 2,0, 0,0,0,0, 0,0,0,0, 4,0, 16,0, 'd','a','t','a', 0,0,0,0,

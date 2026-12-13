@@ -23,6 +23,9 @@
 
 #ifdef T2_USE_ACCELERATE
 #include <Accelerate/Accelerate.h>
+#include <atomic>
+#include <cerrno>
+#include <unistd.h>
 #include <dispatch/dispatch.h>
 #if defined(__aarch64__)
 #include <arm_neon.h>
@@ -165,9 +168,61 @@ static void decode_wav_frames(const uint8_t * data, size_t n_frames, float * mon
     }
 }
 
+namespace {
+struct wav_region {
+    int fd;
+    size_t offset, frame;
+    bool is_pcm;
+    uint16_t channels, bits;
+
+#ifdef T2_USE_ACCELERATE
+    // Each worker reads its own range without moving the shared file position.
+    bool decode(int64_t start, int64_t n, uint8_t * bytes, float * mono) const {
+        const size_t length = (size_t) n * frame;
+        const off_t pos = (off_t) (offset + (size_t) start * frame);
+        for (size_t done = 0; done < length;) {
+            const ssize_t got = pread(fd, bytes + done, length - done, pos + (off_t) done);
+            if (got < 0 && errno == EINTR) continue;
+            if (got <= 0) return false;
+            done += (size_t) got;
+        }
+        decode_wav_frames(bytes, (size_t) n, mono, is_pcm, channels, bits, frame);
+        return true;
+    }
+#endif
+};
+
+struct resample_plan {
+    int64_t n_in, n_out, L, M;
+
+    resample_plan(size_t n, int sr_in, int sr_out) : n_in((int64_t) n) {
+        // Output j sits at input position j * M / L.
+        const int g = std::gcd(sr_in, sr_out);
+        L = sr_out / g;
+        M = sr_in / g;
+        n_out = n_in * L / M;
+    }
+
+#ifdef T2_USE_ACCELERATE
+    static constexpr int64_t block = 2048;
+#endif
+
+    bool can_decimate() const {
+#ifdef T2_USE_ACCELERATE
+        // Each dispatch job has >= 16384 outputs when there is more than one.
+        return M > L && M <= 12 * L && M <= 512 && n_out >= block;
+#else
+        return false;
+#endif
+    }
+
+    bool run(const float * in, float * out, const wav_region * wav = nullptr) const;
+};
+} // namespace
+
 // Choose the destination once the WAV header tells us the rate and length.
 template<typename Allocate>
-static bool read_wav(const std::string & path, std::string & err, Allocate allocate) {
+static bool read_wav(const std::string & path, std::string & err, Allocate allocate, int target_rate = 0) {
     std::unique_ptr<FILE, decltype(&fclose)> file(fopen(path.c_str(), "rb"), fclose);
     FILE * f = file.get();
     if (!f) {
@@ -254,6 +309,25 @@ static bool read_wav(const std::string & path, std::string & err, Allocate alloc
     }
     const size_t n_frames = data_size / frame;
 
+    if (target_rate > 0 && rate != (uint32_t) target_rate) {
+        T2_LOG_INFO("t2_load_audio: resampling %s from %u Hz to %d Hz\n", path.c_str(), rate, target_rate);
+#ifdef T2_USE_ACCELERATE
+        // Decode large WAVs one filter window at a time. Bound per-worker
+        // storage even when frames have padding or many channels.
+        if (rate > (uint32_t) target_rate && rate <= INT32_MAX && frame <= 8 && data_size > buf.size()) {
+            const resample_plan plan(n_frames, (int) rate, target_rate);
+            if (plan.can_decimate()) {
+                const wav_region wav{ fileno(f), data_pos, frame, is_pcm, channels, bits };
+                float * out = allocate((size_t) plan.n_out, target_rate);
+                if (!out || !plan.run(nullptr, out, &wav)) {
+                    err = out ? "truncated WAV data" : "cannot allocate WAV samples";
+                    return false;
+                }
+                return true;
+            }
+        }
+#endif
+    }
     float * mono = allocate(n_frames, (int) rate);
     if (n_frames && !mono) {
         err = "cannot allocate WAV samples";
@@ -347,24 +421,9 @@ static double bessel_i0(double x) {
     return sum;
 }
 
-namespace {
-struct resample_plan {
-    int64_t n_in, n_out, L, M;
-
-    resample_plan(size_t n, int sr_in, int sr_out) : n_in((int64_t) n) {
-        // Output j sits at input position j * M / L.
-        const int g = std::gcd(sr_in, sr_out);
-        L = sr_out / g;
-        M = sr_in / g;
-        n_out = n_in * L / M;
-    }
-
-    void run(const float * in, float * out) const;
-};
-} // namespace
-
-void resample_plan::run(const float * in, float * out) const {
-    if (!n_out) return;
+bool resample_plan::run(const float * in, float * out, const wav_region * wav) const {
+    if (!n_out) return true;
+    if (!in && (!wav || !can_decimate())) return false;
     const double ratio  = (double) L / M;
     const double scale  = std::min(1.0, ratio);
     const double cutoff = 0.97 * scale; // relative to the input Nyquist frequency
@@ -413,9 +472,9 @@ void resample_plan::run(const float * in, float * out) const {
     }
     // Bound both the input span per block and the filter bank. This
     // includes 44.1 kHz -> 16 kHz (M=441, L=160) and integer decimation.
-    constexpr int64_t block = 2048;
+    std::atomic<bool> failed{false};
     std::vector<double> filters;
-    if (M > L && M <= 12 * L && M <= 512 && n_out / jobs >= block) {
+    if (can_decimate()) {
         filters.assign(table.begin(), table.end());
     }
 #endif
@@ -426,7 +485,10 @@ void resample_plan::run(const float * in, float * out) const {
         const int64_t end   = n_out * (int64_t) (job + 1) / jobs;
 #ifdef T2_USE_ACCELERATE
         if (!filters.empty()) {
-            std::vector<double> signal(block * M / L + n_taps), result((block + L - 1) / L);
+            const size_t capacity = (size_t) (block * M / L + n_taps);
+            std::vector<double> signal(capacity), result((block + L - 1) / L);
+            std::vector<uint8_t> bytes(wav ? capacity * wav->frame : 0);
+            std::vector<float> mono(wav ? capacity : 0);
             for (int64_t j = begin; j < end; j += block) {
                 const int64_t count = std::min(block, end - j);
                 const int64_t first = j * M / L;
@@ -437,7 +499,12 @@ void resample_plan::run(const float * in, float * out) const {
                 if (hi < stop) {
                     std::fill(signal.begin() + (hi - start), signal.begin() + (stop - start), 0.0);
                 }
-                vDSP_vspdp(in + lo, 1, signal.data() + (lo - start), 1, hi - lo);
+                // Include the filter overlap on both sides. Only pad at file boundaries.
+                if (wav && !wav->decode(lo, hi - lo, bytes.data(), mono.data())) {
+                    failed = true;
+                    return;
+                }
+                vDSP_vspdp(wav ? mono.data() : in + lo, 1, signal.data() + (lo - start), 1, hi - lo);
                 // Every L outputs the same phase recurs M inputs later.
                 // Start at the absolute phase, even inside a worker block.
                 for (int64_t q = 0; q < std::min(L, count); ++q) {
@@ -490,6 +557,11 @@ void resample_plan::run(const float * in, float * out) const {
         });
 #endif
     }
+#ifdef T2_USE_ACCELERATE
+    return !failed;
+#else
+    return true;
+#endif
 }
 
 std::vector<float> t2_resample(const std::vector<float> & in, int sr_in, int sr_out) {
@@ -527,7 +599,7 @@ float * t2_load_audio(const std::string & path, int sample_rate, int & n_samples
         }
         mono.resize(n);
         return mono.data();
-    });
+    }, sample_rate);
     if (sr == sample_rate && !pcm) {
         err = "cannot allocate WAV samples";
         return nullptr;
@@ -541,7 +613,6 @@ float * t2_load_audio(const std::string & path, int sample_rate, int & n_samples
         }
     }
     if (ok && !pcm && sr > 0 && sample_rate > 0) {
-        T2_LOG_INFO("%s: resampling %s from %d Hz to %d Hz\n", __func__, path.c_str(), sr, sample_rate);
         const resample_plan plan(mono.size(), sr, sample_rate);
         count = plan.n_out;
         pcm.reset(alloc_samples(count));
