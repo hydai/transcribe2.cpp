@@ -468,7 +468,10 @@ bool resample_plan::run(const float * in, float * out, const wav_region * wav) c
 #ifdef T2_USE_ACCELERATE
     // Amortize dispatch overhead and keep the on-demand filter path serial.
     if (use_table && n_out >= 32768) {
-        jobs = std::min<int64_t>(n_out / 16384, t2_default_n_threads());
+        // File windows can be read independently. Give libdispatch enough
+        // ranges to balance the work across cores with different speeds.
+        const int64_t ranges = n_out / 16384;
+        jobs = wav ? ranges : std::min<int64_t>(ranges, t2_default_n_threads());
     }
     // Bound both the input span per block and the filter bank. This
     // includes 44.1 kHz -> 16 kHz (M=441, L=160) and integer decimation.
