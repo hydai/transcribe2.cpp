@@ -19,6 +19,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <numeric>
 
 #ifdef T2_USE_ACCELERATE
 #include <Accelerate/Accelerate.h>
@@ -346,21 +347,25 @@ static double bessel_i0(double x) {
     return sum;
 }
 
-std::vector<float> t2_resample(const std::vector<float> & in, int sr_in, int sr_out) {
-    if (sr_in == sr_out || in.empty() || sr_in <= 0 || sr_out <= 0) {
-        return in;
-    }
-    // polyphase windowed-sinc: output j sits at input position j * M / L
-    int64_t g = sr_in, b = sr_out;
-    while (b) {
-        const int64_t t = g % b;
-        g = b;
-        b = t;
-    }
-    const int64_t L = sr_out / g;
-    const int64_t M = sr_in / g;
+namespace {
+struct resample_plan {
+    int64_t n_in, n_out, L, M;
 
-    const double ratio  = (double) sr_out / sr_in;
+    resample_plan(size_t n, int sr_in, int sr_out) : n_in((int64_t) n) {
+        // Output j sits at input position j * M / L.
+        const int g = std::gcd(sr_in, sr_out);
+        L = sr_out / g;
+        M = sr_in / g;
+        n_out = n_in * L / M;
+    }
+
+    void run(const float * in, float * out) const;
+};
+} // namespace
+
+void resample_plan::run(const float * in, float * out) const {
+    if (!n_out) return;
+    const double ratio  = (double) L / M;
     const double scale  = std::min(1.0, ratio);
     const double cutoff = 0.97 * scale; // relative to the input Nyquist frequency
     const int    zc     = 32;           // zero crossings on each side, at the lower rate
@@ -400,9 +405,6 @@ std::vector<float> t2_resample(const std::vector<float> & in, int sr_in, int sr_
         }
     }
 
-    const int64_t n_in  = (int64_t) in.size();
-    const int64_t n_out = (int64_t) ((n_in * L) / M);
-    std::vector<float> out((size_t) n_out);
     int64_t jobs = 1;
 #ifdef T2_USE_ACCELERATE
     // Amortize dispatch overhead and keep the on-demand filter path serial.
@@ -435,7 +437,7 @@ std::vector<float> t2_resample(const std::vector<float> & in, int sr_in, int sr_
                 if (hi < stop) {
                     std::fill(signal.begin() + (hi - start), signal.begin() + (stop - start), 0.0);
                 }
-                vDSP_vspdp(in.data() + lo, 1, signal.data() + (lo - start), 1, hi - lo);
+                vDSP_vspdp(in + lo, 1, signal.data() + (lo - start), 1, hi - lo);
                 // Every L outputs the same phase recurs M inputs later.
                 // Start at the absolute phase, even inside a worker block.
                 for (int64_t q = 0; q < std::min(L, count); ++q) {
@@ -443,7 +445,7 @@ std::vector<float> t2_resample(const std::vector<float> & in, int sr_in, int sr_
                     const int64_t n = 1 + (count - 1 - q) / L;
                     const double * w = filters.data() + (num % L) * n_taps;
                     vDSP_desampD(signal.data() + (num / L - first), M, w, result.data(), n, n_taps);
-                    vDSP_vdpsp(result.data(), 1, out.data() + j + q, L, n);
+                    vDSP_vdpsp(result.data(), 1, out + j + q, L, n);
                 }
             }
             return;
@@ -488,10 +490,17 @@ std::vector<float> t2_resample(const std::vector<float> & in, int sr_in, int sr_
         });
 #endif
     }
+}
+
+std::vector<float> t2_resample(const std::vector<float> & in, int sr_in, int sr_out) {
+    if (sr_in == sr_out || in.empty() || sr_in <= 0 || sr_out <= 0) return in;
+    const resample_plan plan(in.size(), sr_in, sr_out);
+    std::vector<float> out((size_t) plan.n_out);
+    plan.run(in.data(), out.data());
     return out;
 }
 
-static float * alloc_samples(size_t n) {
+static float * alloc_samples(uint64_t n) {
     if (n > (size_t) std::numeric_limits<int>::max() || n > SIZE_MAX / sizeof(float)) return nullptr;
     return (float *) std::malloc(sizeof(float) * std::max<size_t>(1, n));
 }
@@ -505,7 +514,7 @@ float * t2_load_audio(const std::string & path, int sample_rate, int & n_samples
     }
     std::vector<float> mono;
     std::unique_ptr<float, decltype(&std::free)> pcm(nullptr, std::free);
-    size_t count = 0;
+    uint64_t count = 0;
     int sr = 0;
     std::string err_wav;
     const bool ok = read_wav(path, err_wav, [&](size_t n, int rate) {
@@ -523,14 +532,7 @@ float * t2_load_audio(const std::string & path, int sample_rate, int & n_samples
         err = "cannot allocate WAV samples";
         return nullptr;
     }
-    if (ok && pcm) {
-        n_samples = (int) count;
-        return pcm.release();
-    }
-    if (ok) {
-        T2_LOG_INFO("%s: resampling %s from %d Hz to %d Hz\n", __func__, path.c_str(), sr, sample_rate);
-        mono = t2_resample(mono, sr, sample_rate);
-    } else {
+    if (!ok) {
         pcm.reset();
         std::string err_ff;
         if (!t2_read_audio_ffmpeg(path, sample_rate, mono, err_ff)) {
@@ -538,13 +540,22 @@ float * t2_load_audio(const std::string & path, int sample_rate, int & n_samples
             return nullptr;
         }
     }
-    pcm.reset(alloc_samples(mono.size()));
+    if (ok && !pcm && sr > 0 && sample_rate > 0) {
+        T2_LOG_INFO("%s: resampling %s from %d Hz to %d Hz\n", __func__, path.c_str(), sr, sample_rate);
+        const resample_plan plan(mono.size(), sr, sample_rate);
+        count = plan.n_out;
+        pcm.reset(alloc_samples(count));
+        if (pcm) plan.run(mono.data(), pcm.get());
+    } else if (!pcm) {
+        count = mono.size();
+        pcm.reset(alloc_samples(count));
+        if (pcm && count) memcpy(pcm.get(), mono.data(), sizeof(float) * count);
+    }
     if (!pcm) {
         err = "cannot allocate audio samples";
         return nullptr;
     }
-    if (!mono.empty()) memcpy(pcm.get(), mono.data(), sizeof(float) * mono.size());
-    n_samples = (int) mono.size();
+    n_samples = (int) count;
     return pcm.release();
 }
 

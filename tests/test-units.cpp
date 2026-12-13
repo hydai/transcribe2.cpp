@@ -331,7 +331,8 @@ static void test_split_audio() {
     CHECK(!chunked && one.size() == 1);
 }
 
-static void check_wav(const uint8_t * wav, size_t size, const std::vector<float> & expected, bool valid = true) {
+static void check_wav(const uint8_t * wav, size_t size, const std::vector<float> & expected, bool valid = true,
+                      int rate = 16000) {
     const char * path = "test-units-pcm.wav";
     FILE * f = fopen(path, "wbx");
     CHECK(f != nullptr);
@@ -344,14 +345,15 @@ static void check_wav(const uint8_t * wav, size_t size, const std::vector<float>
     const bool ok = t2_read_wav(path, mono, sr, err);
     CHECK(ok == valid);
     if (ok) {
-        auto matches = [&](const float * data, size_t n) {
+        auto matches = [](const float * data, size_t n, const std::vector<float> & expected) {
             return n == expected.size() && (!n || memcmp(data, expected.data(), n * sizeof(float)) == 0);
         };
-        CHECK(sr == 16000 && matches(mono.data(), mono.size()));
+        CHECK(sr == rate && matches(mono.data(), mono.size(), expected));
         int count = -1;
         float * samples = nullptr;
         CHECK(t2_load_audio_file(path, &samples, &count) == 0);
-        CHECK(samples && count >= 0 && matches(samples, (size_t) count));
+        const auto converted = t2_resample(expected, rate, 16000);
+        CHECK(samples && count >= 0 && matches(samples, (size_t) count, converted));
         t2_free_audio(samples);
     }
     CHECK(std::remove(path) == 0);
@@ -490,6 +492,32 @@ static void test_wav_blocks() {
     check(frames * 6);
 }
 
+static void test_wav_resample() {
+    // Compare the public loader with decoding and resampling in memory.
+    // Include a zero-length result, upsampling and a partial final frame.
+    for (int rate : { 8000, 44100, 48000 }) {
+        for (int frames : { 0, 1, 97, 7001 }) {
+            std::vector<uint8_t> wav = {
+                'R','I','F','F', 0,0,0,0, 'W','A','V','E', 'f','m','t',' ', 16,0,0,0,
+                1,0, 2,0, 0,0,0,0, 0,0,0,0, 4,0, 16,0, 'd','a','t','a', 0,0,0,0,
+            };
+            wav.resize(44 + 4 * frames + 2);
+            write_u32(wav.data() + 4, (uint32_t) wav.size() - 8);
+            write_u32(wav.data() + 24, rate);
+            write_u32(wav.data() + 28, rate * 4);
+            write_u32(wav.data() + 40, frames * 4 + 2);
+            std::vector<float> expected(frames);
+            uint32_t seed = 1;
+            for (int i = 0; i < frames; ++i) {
+                seed = seed * 1664525u + 1013904223u;
+                write_u32(wav.data() + 44 + i * 4, seed);
+                expected[i] = ((int16_t) seed + (int16_t) (seed >> 16)) / 65536.0f;
+            }
+            check_wav(wav.data(), wav.size(), expected, true, rate);
+        }
+    }
+}
+
 static void test_resample() {
     // a 1 kHz tone at 48 kHz -> 16 kHz keeps its amplitude
     std::vector<float> x(48000);
@@ -586,6 +614,7 @@ int main() {
     test_wav_pcm24();
     test_wav32();
     test_wav_blocks();
+    test_wav_resample();
     test_resample();
     test_word_boundaries();
     if (g_failures) {
