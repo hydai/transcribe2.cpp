@@ -16,6 +16,8 @@
 #include "ggml-cpu.h"
 #ifdef GGML_USE_METAL
 #include "ggml-metal.h"
+#include <dispatch/dispatch.h>
+#include <exception>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #endif
@@ -350,9 +352,43 @@ bool t2_model_load(const std::string & path, t2_model & model, t2_vocab & vocab,
         mel.n_mels = hp.n_mels;
         model.languages = r.arr_str(a + "languages");
 
-        // tokenizers
-        load_bpe(r, "tokenizer.ggml.tokens", "tokenizer.ggml.token_type", "tokenizer.ggml.merges", vocab.main);
-        load_bpe(r, "tokenizer.align.tokens", "tokenizer.align.token_type", "tokenizer.align.merges", vocab.align);
+        auto read_bpe = [&] {
+            load_bpe(r, "tokenizer.ggml.tokens", "tokenizer.ggml.token_type", "tokenizer.ggml.merges", vocab.main);
+            load_bpe(r, "tokenizer.align.tokens", "tokenizer.align.token_type", "tokenizer.align.merges", vocab.align);
+        };
+#if defined(GGML_USE_METAL) && defined(__aarch64__)
+        if (mapping) {
+            // Both jobs only read GGUF metadata. Build the CPU vocabularies
+            // while Metal registers the mapping, then join before consuming
+            // either result. Never let an exception escape a dispatch callback.
+            std::exception_ptr errors[2];
+            auto prepare = [&](size_t i) {
+                try {
+                    if (i == 0) {
+                        model.buf_w = bind_metal_weights(mapping.get(), mapped_size, gctx, buft);
+                    } else {
+                        read_bpe();
+                    }
+                } catch (...) {
+                    errors[i] = std::current_exception();
+                }
+            };
+            dispatch_apply_f(2, DISPATCH_APPLY_AUTO, &prepare, [](void * data, size_t i) {
+                (*static_cast<decltype(prepare) *>(data))(i);
+            });
+            if (model.buf_w) {
+                model.mapped_weights = std::move(mapping);
+            } else {
+                mapping.reset();
+            }
+            for (auto & error : errors) {
+                if (error) std::rethrow_exception(error);
+            }
+        } else
+#endif
+        {
+            read_bpe();
+        }
         int v = 0;
         r.u32("tokenizer.ggml.eos_token_id", v);           vocab.eos_id = v;
         r.u32("tokenizer.ggml.bos_token_id", v);           vocab.bos_id = v;
@@ -484,16 +520,6 @@ bool t2_model_load(const std::string & path, t2_model & model, t2_vocab & vocab,
     }
 
     // ---- allocate and read the weights ----
-#if defined(GGML_USE_METAL) && defined(__aarch64__)
-    if (mapping) {
-        model.buf_w = bind_metal_weights(mapping.get(), mapped_size, gctx, buft);
-        if (model.buf_w) {
-            model.mapped_weights = std::move(mapping);
-        } else {
-            mapping.reset();
-        }
-    }
-#endif
     if (!model.buf_w) {
         model.buf_w = ggml_backend_alloc_ctx_tensors_from_buft(ctx_meta, buft);
     }
