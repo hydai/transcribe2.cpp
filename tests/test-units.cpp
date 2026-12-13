@@ -343,7 +343,8 @@ static void check_wav(const uint8_t * wav, size_t size, const std::vector<float>
     const bool ok = t2_read_wav(path, mono, sr, err);
     CHECK(std::remove(path) == 0);
     CHECK(ok == !expected.empty());
-    if (ok) CHECK(sr == 16000 && mono == expected);
+    if (ok) CHECK(sr == 16000 && mono.size() == expected.size() &&
+                  memcmp(mono.data(), expected.data(), mono.size() * sizeof(float)) == 0);
 }
 
 static void write_u32(uint8_t * dst, uint32_t x) {
@@ -400,6 +401,45 @@ static void test_wav_pcm24() {
             write_u32(wav.data() + 4, (uint32_t) wav.size() - 8);
             write_u32(wav.data() + 28, 16000 * stride);
             check_wav(wav.data(), wav.size(), expected);
+        }
+    }
+}
+
+static void test_wav32() {
+    // Cancellation, 33-bit sums, subnormals and large finite floats. A JUNK
+    // chunk leaves the first sample only two-byte aligned.
+    const uint32_t bits[] = { 0x7fffffff, 0x80000000, 0x80000000, 0x80000000,
+                              0x7f7fffff, 0x7f7fffff, 0x00000001, 0x00800000,
+                              0x3f800000, 0xbf800000, 0x01000001, 0xfeffffff,
+                              0x7fffffff, 0x7fffffff, 0x00000000, 0x80000000 };
+    for (int format : { 1, 3 }) {
+        for (int channels : { 1, 2, 3 }) {
+            for (int frames : { 1, 3, 4, 5, 8, 17 }) {
+                const int stride = channels * 4;
+                std::vector<uint8_t> wav = {
+                    'R','I','F','F', 0,0,0,0, 'W','A','V','E', 'f','m','t',' ', 16,0,0,0,
+                    (uint8_t) format,0, (uint8_t) channels,0, 0x80,0x3e,0,0, 0,0,0,0, (uint8_t) stride,0, 32,0,
+                    'J','U','N','K', 2,0,0,0, 0,0, 'd','a','t','a', 0,0,0,0,
+                };
+                write_u32(wav.data() + 28, 16000 * stride);
+                write_u32(wav.data() + 50, frames * stride);
+                wav.resize(54 + frames * stride);
+                write_u32(wav.data() + 4, (uint32_t) wav.size() - 8);
+                std::vector<float> expected;
+                for (int f = 0; f < frames; ++f) {
+                    double sum = 0;
+                    for (int c = 0; c < channels; ++c) {
+                        const int i = f * channels + c;
+                        const uint32_t word = bits[i % std::size(bits)];
+                        write_u32(wav.data() + 54 + 4 * i, word);
+                        float x;
+                        memcpy(&x, &word, 4);
+                        sum += format == 1 ? (int32_t) word / 2147483648.0 : (double) x;
+                    }
+                    expected.push_back((float) (sum / channels));
+                }
+                check_wav(wav.data(), wav.size(), expected);
+            }
         }
     }
 }
@@ -534,6 +574,7 @@ int main() {
     test_split_audio();
     test_wav_pcm16();
     test_wav_pcm24();
+    test_wav32();
     test_wav_blocks();
     test_resample();
     test_word_boundaries();

@@ -99,6 +99,31 @@ static void decode_wav_frames(const uint8_t * data, size_t n_frames, float * mon
         return;
     }
 #if defined(T2_USE_ACCELERATE) && defined(__aarch64__)
+    if (bits == 32 && (channels == 1 || channels == 2) && frame == (size_t) 4 * channels) {
+        // Use byte loads even for unaligned chunks. The scalar accumulator
+        // starts at +0, which also normalizes a first sample of -0.
+        auto load = [](const uint8_t * p) { return vreinterpretq_s32_u8(vld1q_u8(p)); };
+        auto as_float = [](int32x4_t v) { return vaddq_f32(vdupq_n_f32(0), vreinterpretq_f32_s32(v)); };
+        auto mix = [&](int32x4_t v) {
+            if (is_pcm) {
+                // Widen before adding the channels: their sum needs 33 bits.
+                return vcvtq_n_f64_s64(vpaddlq_s32(v), 32);
+            }
+            const float32x4_t x = as_float(v);
+            return vmulq_n_f64(vpaddq_f64(vcvt_f64_f32(vget_low_f32(x)), vcvt_high_f64_f32(x)), 0.5);
+        };
+        for (; n_frames >= 4; n_frames -= 4, data += 4 * frame, mono += 4) {
+            const int32x4_t a = load(data);
+            if (channels == 1) {
+                vst1q_f32(mono, is_pcm ? vcvtq_n_f32_s32(a, 31) : as_float(a));
+            } else {
+                const float64x2_t lo = mix(a);
+                const float64x2_t hi = mix(load(data + 16));
+                vst1q_f32(mono, vcvt_high_f32_f64(vcvt_f32_f64(lo), hi));
+            }
+        }
+        // The generic loop below handles the final partial vector.
+    }
     if (is_pcm && bits == 24 && channels == 1 && frame == 3) {
         unpack_pcm24<1>(data, n_frames, mono);
         return;
