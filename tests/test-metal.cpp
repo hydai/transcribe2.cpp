@@ -205,6 +205,18 @@ static bool test_ctc_rows(t2_context & ctx) {
         fprintf(stderr, "Unexpected eager CTC output\n");
         return false;
     }
+    // A stream can shrink its window after a trim. Reuse the output across
+    // different frame counts and heads, then check the original scores again.
+    if (!t2_encode(ctx.rt, ctx.model, mel.data(), 81, T2_ALIGN_OUT_BOUNDARY, 0, 1, eager) ||
+        eager.n_enc >= full.n_enc || eager.ctc_logits.size() != (size_t) eager.n_enc * vocab ||
+        eager.bnd_logits.size() != 2 * 81 ||
+        !t2_encode(ctx.rt, ctx.model, mel.data(), frames, T2_ALIGN_OUT_CTC, 0, 1, eager) ||
+        eager.ctc_logits != full.ctc_logits || !eager.bnd_logits.empty() ||
+        !t2_encode(ctx.rt, ctx.model, mel.data(), frames, T2_ALIGN_OUT_NONE, 0, 1, eager) ||
+        !eager.ctc_logits.empty() || !eager.bnd_logits.empty() || !eager.ctc_hidden.empty()) {
+        fprintf(stderr, "Stale encoder output after a window change\n");
+        return false;
+    }
     for (int count : { 1, 33, 129 }) {
         std::vector<int32_t> ids;
         for (int i = 0; i < count - 1; ++i) {

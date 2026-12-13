@@ -1039,12 +1039,17 @@ static bool build_encoder(ggml_context * ctx, const t2_runtime & rt, const t2_mo
     return true;
 }
 
-static std::vector<float> tensor_to_vec(ggml_tensor * t) {
-    std::vector<float> v(ggml_nelements(t));
-    if (ggml_is_contiguous(t)) {
+// Streaming reuses the encoder output across updates. Keep its storage
+// as the window grows instead of clearing and allocating all CTC scores.
+static void read_tensor(ggml_tensor * t, std::vector<float> & v) {
+    if (!t) {
+        v.clear();
+    } else if (ggml_is_contiguous(t)) {
+        v.resize(ggml_nelements(t));
         ggml_backend_tensor_get(t, v.data(), 0, ggml_nbytes(t));
+    } else {
+        v.assign(ggml_nelements(t), 0.0f);
     }
-    return v;
 }
 
 static bool alloc_encoder_graph(t2_runtime & rt, const t2_model & model, enc_graph & g,
@@ -1102,7 +1107,7 @@ bool t2_project_ctc(t2_runtime & rt, const t2_model & model, t2_encoder_out & ou
         return false;
     }
     out.n_ctc = (int) ids.size();
-    out.ctc_logits = tensor_to_vec(g.ctc);
+    read_tensor(g.ctc, out.ctc_logits);
     return true;
 }
 
@@ -1161,22 +1166,14 @@ bool t2_encode(t2_runtime & rt, const t2_model & model, const float * mel, int n
     out.n_enc = g.n_enc;
     out.n_mel = n_frames;
     out.n_ctc = g.ctc ? (int) g.ctc->ne[0] : 0;
-    out.ctc_logits.clear();
-    out.ctc_hidden.clear();
-    out.bnd_logits.clear();
-    if (g.ctc_hidden) {
-        out.ctc_hidden = tensor_to_vec(g.ctc_hidden);
-    }
-    if (g.ctc) {
-        out.ctc_logits = tensor_to_vec(g.ctc);
-    }
-    if (g.bnd) {
-        out.bnd_logits = tensor_to_vec(g.bnd);
-    }
+    read_tensor(g.ctc_hidden, out.ctc_hidden);
+    read_tensor(g.ctc, out.ctc_logits);
+    read_tensor(g.bnd, out.bnd_logits);
     if (dump) {
         t2_dump("mel", mel, { n_frames, model.hp.n_mels });
         for (auto & d : g.dumps) {
-            auto v = tensor_to_vec(d.second);
+            std::vector<float> v;
+            read_tensor(d.second, v);
             t2_dump(d.first, v.data(), { d.second->ne[1], d.second->ne[0] });
         }
         if (g.ctc) {
