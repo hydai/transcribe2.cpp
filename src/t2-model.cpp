@@ -866,17 +866,30 @@ static ggml_tensor * attention(ggml_context * ctx, ggml_tensor * q, ggml_tensor 
 // encoder
 // ===========================================================================
 
+// One audio chunk of an encoder graph. Several chunks share the conformer
+// layers in a [D, T * B] layout, each padded to the longest one (T frames).
+struct enc_chunk {
+    int           n_mel = 0;       // mel frames
+    int           slot  = -1;      // first decoder slot, or -1
+    int           n_enc = 0;       // encoder frames
+    ggml_tensor * mel   = nullptr; // input [n_mels, n_mel]
+    ggml_tensor * bnd   = nullptr; // output [2, n_mel]
+};
+
 struct enc_graph {
-    ggml_cgraph * gf         = nullptr;
-    ggml_tensor * mel        = nullptr; // input [n_mels, T_mel]
-    ggml_tensor * pos        = nullptr; // input [T_enc]
-    ggml_tensor * ctc_w      = nullptr; // optional inputs for the requested CTC rows
-    ggml_tensor * ctc_b      = nullptr;
-    ggml_tensor * ctc_hidden = nullptr; // encoder output saved for post-decode projection
-    ggml_tensor * ctc        = nullptr; // output [n_ctc, T_enc]
-    ggml_tensor * bnd        = nullptr; // output [2, T_mel]
+    ggml_cgraph *          gf         = nullptr;
+    std::vector<enc_chunk> chunks;
+    ggml_tensor *          mel        = nullptr; // input of the first chunk [n_mels, T_mel]
+    ggml_tensor *          pos        = nullptr; // input [T * B]
+    ggml_tensor *          kq_mask    = nullptr; // input [T, T, 1, B] when the chunk lengths differ
+    ggml_tensor *          frame_mask = nullptr; // input [1, T * B] when the chunk lengths differ
+    ggml_tensor *          ctc_w      = nullptr; // optional inputs for the requested CTC rows
+    ggml_tensor *          ctc_b      = nullptr;
+    ggml_tensor *          ctc_hidden = nullptr; // encoder output saved for post-decode projection [D, T * B]
+    ggml_tensor *          ctc        = nullptr; // output [n_ctc, T_enc]
+    ggml_tensor *          bnd        = nullptr; // output of the first chunk [2, T_mel]
     std::vector<std::pair<std::string, ggml_tensor *>> dumps;
-    int n_enc = 0;
+    int n_enc = 0; // encoder frames per chunk in the layout (T)
 };
 
 static ggml_tensor * subsample(ggml_context * ctx, const t2_model & model, ggml_tensor * mel, int & n_frames_out) {
@@ -950,30 +963,108 @@ static void build_ctc(ggml_context * ctx, const t2_model & model, ggml_tensor * 
     ggml_build_forward_expand(g.gf, g.ctc);
 }
 
-static bool build_encoder(ggml_context * ctx, const t2_runtime & rt, const t2_model & model, int n_mel,
-                          int align_outputs, int slot, int n_slots, bool dump, int n_ctc_rows, bool defer_ctc,
-                          enc_graph & g) {
+// word boundary head of one chunk: encoder block h_bnd [D, n_enc] and the chunk's mel input
+static ggml_tensor * build_boundary(ggml_context * ctx, const t2_model & model, ggml_tensor * h_bnd, ggml_tensor * mel,
+                                    int n_enc, int n_mel) {
+    const auto & hp  = model.hp;
+    const int    A   = hp.n_align_state;
+    const int    sub = hp.sub_factor;
+    // encoder frames -> spectrogram frames: projection + learned sub-frame embedding
+    ggml_tensor * p = linear(ctx, h_bnd, model.aenc_w, model.aenc_b);            // [A, T_enc]
+    p = ggml_reshape_3d(ctx, p, A, 1, n_enc);
+    ggml_tensor * sf = ggml_reshape_3d(ctx, model.subframe, A, sub, 1);
+    p = ggml_add(ctx, ggml_repeat_4d(ctx, p, A, sub, n_enc, 1), sf);
+    p = ggml_reshape_2d(ctx, p, A, (int64_t) sub * n_enc);                       // [A, 8*T_enc]
+    if (p->ne[1] >= n_mel) {
+        p = ggml_view_2d(ctx, p, A, n_mel, p->nb[1], 0);
+    } else {
+        p = ggml_pad_ext(ctx, p, 0, 0, 0, (int) (n_mel - p->ne[1]), 0, 0, 0, 0);
+    }
+    // + Conv1d(mel)
+    ggml_tensor * mp = conv1d_taps(ctx, mel, model.amel_w, model.amel_b, 1);     // [A, T_mel]
+    ggml_tensor * h  = ggml_add(ctx, p, mp);
+
+    for (size_t j = 0; j < model.ablk.size(); ++j) {
+        const auto & B = model.ablk[j];
+        // GroupNorm(1 group): normalize over all channels and frames
+        ggml_tensor * n = ggml_reshape_1d(ctx, ggml_cont(ctx, h), ggml_nelements(h));
+        n = ggml_norm(ctx, n, hp.gn_eps);
+        n = ggml_reshape_2d(ctx, n, A, n_mel);
+        n = ggml_add(ctx, ggml_mul(ctx, n, B.norm_w), B.norm_b);
+        n = conv1d_taps(ctx, n, B.conv_w, B.conv_b, hp.dilations[j]);
+        n = ggml_gelu_erf(ctx, n);
+        n = linear(ctx, n, B.pw_w, B.pw_b);
+        h = ggml_add(ctx, h, n);
+    }
+    return linear(ctx, h, model.aout_w, model.aout_b); // [2, T_mel]
+}
+
+// Encoder graph for g.chunks (n_mel and slot filled in). A single chunk keeps
+// its own shapes. Several chunks are padded to the longest one: padded keys
+// are masked out of attention and padded frames are zeroed before the
+// depthwise convolution, so the valid frames match separate graphs.
+static bool build_encoder(ggml_context * ctx, const t2_runtime & rt, const t2_model & model, int align_outputs,
+                          int n_slots, bool dump, int n_ctc_rows, bool defer_ctc, enc_graph & g) {
     const auto & hp = model.hp;
+    const int    B  = (int) g.chunks.size();
     g.gf = ggml_new_graph_custom(ctx, T2_MAX_NODES, false);
 
-    g.mel = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hp.n_mels, n_mel);
-    ggml_set_name(g.mel, "mel");
-    ggml_set_input(g.mel);
-
-    int n_enc = 0;
-    ggml_tensor * x = subsample(ctx, model, g.mel, n_enc);
-    g.n_enc = n_enc;
-    if (slot >= 0 && n_enc > rt.n_audio_ctx) {
-        T2_LOG_ERROR("%s: %d encoder frames exceed the capacity of %d\n", __func__, n_enc, rt.n_audio_ctx);
-        return false;
+    std::vector<ggml_tensor *> xs;
+    int T = 0;
+    for (int b = 0; b < B; ++b) {
+        auto & c = g.chunks[b];
+        c.mel = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hp.n_mels, c.n_mel);
+        if (B == 1) {
+            ggml_set_name(c.mel, "mel");
+        } else {
+            ggml_format_name(c.mel, "mel_%d", b);
+        }
+        ggml_set_input(c.mel);
+        xs.push_back(subsample(ctx, model, c.mel, c.n_enc));
+        if (c.slot >= 0 && c.n_enc > rt.n_audio_ctx) {
+            T2_LOG_ERROR("%s: %d encoder frames exceed the capacity of %d\n", __func__, c.n_enc, rt.n_audio_ctx);
+            return false;
+        }
+        T = std::max(T, c.n_enc);
     }
+    g.mel   = g.chunks[0].mel;
+    g.n_enc = T;
+
+    bool ragged = false;
+    for (int b = 0; b < B; ++b) {
+        if (g.chunks[b].n_enc < T) {
+            ragged = true;
+            xs[b]  = ggml_pad(ctx, xs[b], 0, T - g.chunks[b].n_enc, 0, 0);
+        }
+    }
+    // concatenate the chunks in order along the frames
+    while (xs.size() > 1) {
+        std::vector<ggml_tensor *> next;
+        for (size_t i = 0; i + 1 < xs.size(); i += 2) {
+            next.push_back(ggml_concat(ctx, xs[i], xs[i + 1], 1));
+        }
+        if (xs.size() % 2) {
+            next.push_back(xs.back());
+        }
+        xs.swap(next);
+    }
+    ggml_tensor * x = xs[0]; // [D, T * B]
+    const int     N = T * B;
     if (dump) {
         g.dumps.push_back({ "enc_sub", x });
     }
 
-    g.pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_enc);
+    g.pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, N);
     ggml_set_name(g.pos, "enc_pos");
     ggml_set_input(g.pos);
+    if (ragged) {
+        g.kq_mask = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, T, T, 1, B);
+        ggml_set_name(g.kq_mask, "enc_kq_mask");
+        ggml_set_input(g.kq_mask);
+        g.frame_mask = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, N);
+        ggml_set_name(g.frame_mask, "enc_frame_mask");
+        ggml_set_input(g.frame_mask);
+    }
 
     const int   D     = hp.n_enc_state;
     const int   H     = hp.n_enc_head;
@@ -997,50 +1088,56 @@ static bool build_encoder(ggml_context * ctx, const t2_runtime & rt, const t2_mo
 
         // self-attention: per-head q/k RMSNorm, then RoPE (NeoX), bidirectional
         h = rms_norm(ctx, x, L.attn_norm, eps);
-        ggml_tensor * qkv = ggml_mul_mat(ctx, L.qkv_w, h); // [3D, T]
-        ggml_tensor * q = nullptr;
+        ggml_tensor * qkv = ggml_mul_mat(ctx, L.qkv_w, h); // [3D, N]
+        ggml_tensor * q = nullptr; // [hd, H, T, B]
         ggml_tensor * k = nullptr;
-        ggml_tensor * v = ggml_view_3d(ctx, qkv, hd, H, n_enc, hd * es, qkv->nb[1], (size_t) 2 * D * es);
+        ggml_tensor * v = ggml_view_4d(ctx, qkv, hd, H, T, B, hd * es, qkv->nb[1], qkv->nb[1] * T, (size_t) 2 * D * es);
         if (L.qk_norm) {
-            // q and k heads together: [hd, 2H, T]
-            ggml_tensor * qk = ggml_view_3d(ctx, qkv, hd, 2 * H, n_enc, hd * es, qkv->nb[1], 0);
+            // q and k heads together: [hd, 2H, N]
+            ggml_tensor * qk = ggml_view_3d(ctx, qkv, hd, 2 * H, N, hd * es, qkv->nb[1], 0);
             qk = rms_norm(ctx, qk, L.qk_norm, eps);
             qk = ggml_rope_ext(ctx, qk, g.pos, nullptr, hd, GGML_ROPE_TYPE_NEOX, 0, hp.enc_rope_base, 1.0f, 0.0f,
                                1.0f, 0.0f, 0.0f);
-            q = ggml_view_3d(ctx, qk, hd, H, n_enc, qk->nb[1], qk->nb[2], 0);
-            k = ggml_view_3d(ctx, qk, hd, H, n_enc, qk->nb[1], qk->nb[2], (size_t) H * qk->nb[1]);
+            q = ggml_view_4d(ctx, qk, hd, H, T, B, qk->nb[1], qk->nb[2], qk->nb[2] * T, 0);
+            k = ggml_view_4d(ctx, qk, hd, H, T, B, qk->nb[1], qk->nb[2], qk->nb[2] * T, (size_t) H * qk->nb[1]);
         } else {
-            q = ggml_view_3d(ctx, qkv, hd, H, n_enc, hd * es, qkv->nb[1], 0);
-            k = ggml_view_3d(ctx, qkv, hd, H, n_enc, hd * es, qkv->nb[1], (size_t) D * es);
+            q = ggml_view_3d(ctx, qkv, hd, H, N, hd * es, qkv->nb[1], 0);
+            k = ggml_view_3d(ctx, qkv, hd, H, N, hd * es, qkv->nb[1], (size_t) D * es);
             q = rms_norm(ctx, q, L.q_norm, eps);
             k = rms_norm(ctx, k, L.k_norm, eps);
             q = ggml_rope_ext(ctx, q, g.pos, nullptr, hd, GGML_ROPE_TYPE_NEOX, 0, hp.enc_rope_base, 1.0f, 0.0f, 1.0f,
                               0.0f, 0.0f);
             k = ggml_rope_ext(ctx, k, g.pos, nullptr, hd, GGML_ROPE_TYPE_NEOX, 0, hp.enc_rope_base, 1.0f, 0.0f, 1.0f,
                               0.0f, 0.0f);
+            q = ggml_reshape_4d(ctx, q, hd, H, T, B);
+            k = ggml_reshape_4d(ctx, k, hd, H, T, B);
         }
-        ggml_tensor * Q = ggml_permute(ctx, q, 0, 2, 1, 3); // [hd, T, H]
-        ggml_tensor * K = ggml_permute(ctx, k, 0, 2, 1, 3); // [hd, T, H]
-        ggml_tensor * V = rt.fa_enc ? ggml_permute(ctx, v, 0, 2, 1, 3)                    // [hd, T, H]
-                                    : ggml_cont(ctx, ggml_permute(ctx, v, 1, 2, 0, 3));  // [T, hd, H]
-        ggml_tensor * a = attention(ctx, Q, K, V, nullptr, scale, rt.fa_enc);          // [D, T]
+        ggml_tensor * Q = ggml_permute(ctx, q, 0, 2, 1, 3); // [hd, T, H, B]
+        ggml_tensor * K = ggml_permute(ctx, k, 0, 2, 1, 3); // [hd, T, H, B]
+        ggml_tensor * V = rt.fa_enc ? ggml_permute(ctx, v, 0, 2, 1, 3)                    // [hd, T, H, B]
+                                    : ggml_cont(ctx, ggml_permute(ctx, v, 1, 2, 0, 3));  // [T, hd, H, B]
+        ggml_tensor * a = attention(ctx, Q, K, V, g.kq_mask, scale, rt.fa_enc);        // [D, N]
         x = ggml_add(ctx, x, linear(ctx, a, L.o_w, L.o_b));
 
         // convolution module: pointwise -> GLU -> depthwise (BN folded) -> SiLU -> pointwise
         h = rms_norm(ctx, x, L.conv_norm, eps);
-        h = linear(ctx, h, L.pw1_w, L.pw1_b); // [2D, T]
-        ggml_tensor * ga = ggml_view_2d(ctx, h, D, n_enc, h->nb[1], 0);
-        ggml_tensor * gb = ggml_view_2d(ctx, h, D, n_enc, h->nb[1], (size_t) D * es);
-        h = ggml_mul(ctx, ga, ggml_sigmoid(ctx, gb));                             // [D, T]
+        h = linear(ctx, h, L.pw1_w, L.pw1_b); // [2D, N]
+        ggml_tensor * ga = ggml_view_2d(ctx, h, D, N, h->nb[1], 0);
+        ggml_tensor * gb = ggml_view_2d(ctx, h, D, N, h->nb[1], (size_t) D * es);
+        h = ggml_mul(ctx, ga, ggml_sigmoid(ctx, gb));                             // [D, N]
+        if (g.frame_mask) {
+            h = ggml_mul(ctx, h, g.frame_mask); // the padding of each chunk is zero, as in a separate graph
+        }
         // Metal's pad kernel reads both input strides, so it can consume
         // the transpose directly without materializing another [T, D] tensor.
-        ggml_tensor * ht = ggml_transpose(ctx, h);
+        ggml_tensor * ht = B == 1 ? ggml_transpose(ctx, h)
+                                  : ggml_permute(ctx, ggml_reshape_3d(ctx, h, D, T, B), 1, 0, 2, 3); // [T, D, B]
         if (!strided_pad) {
             ht = ggml_cont(ctx, ht);
         }
-        ht = ggml_pad_ext(ctx, ht, Kc / 2, Kc / 2, 0, 0, 0, 0, 0, 0);              // [T + K - 1, D]
-        h = ggml_ssm_conv(ctx, ggml_reshape_3d(ctx, ht, ht->ne[0], D, 1), L.dw_w); // [D, T, 1]
-        h = ggml_reshape_2d(ctx, h, D, n_enc);
+        ht = ggml_pad_ext(ctx, ht, Kc / 2, Kc / 2, 0, 0, 0, 0, 0, 0);              // [T + K - 1, D, B]
+        h = ggml_ssm_conv(ctx, ggml_reshape_3d(ctx, ht, ht->ne[0], D, B), L.dw_w); // [D, T, B]
+        h = ggml_reshape_2d(ctx, h, D, N);
         h = ggml_silu(ctx, ggml_add(ctx, h, L.dw_b));
         x = ggml_add(ctx, x, linear(ctx, h, L.pw2_w, L.pw2_b));
 
@@ -1063,10 +1160,18 @@ static bool build_encoder(ggml_context * ctx, const t2_runtime & rt, const t2_mo
     if (dump) {
         g.dumps.push_back({ "enc_out", x });
     }
+    // frames [b*T, b*T + n_enc) of a [*, N] tensor
+    auto frames = [&](ggml_tensor * t, int b) {
+        return B == 1 ? t : ggml_view_2d(ctx, t, t->ne[0], g.chunks[b].n_enc, t->nb[1], (size_t) b * T * t->nb[1]);
+    };
 
-    // projection to the decoder width, then the cross-attention K/V of every decoder layer into `slot`
-    if (slot >= 0) {
-        ggml_tensor * e = ggml_mul_mat(ctx, model.proj_w, x); // [D_dec, T]
+    // projection to the decoder width, then the cross-attention K/V of every decoder layer into each chunk's slots
+    bool any_slot = false;
+    for (const auto & c : g.chunks) {
+        any_slot = any_slot || c.slot >= 0;
+    }
+    if (any_slot) {
+        ggml_tensor * e = ggml_mul_mat(ctx, model.proj_w, x); // [D_dec, N]
         if (dump) {
             g.dumps.push_back({ "enc_proj", e });
         }
@@ -1075,21 +1180,30 @@ static bool build_encoder(ggml_context * ctx, const t2_runtime & rt, const t2_mo
         const int nc  = dhd * dH;
         for (int il = 0; il < hp.n_dec_layer; ++il) {
             const auto &  L   = model.dec[il];
-            ggml_tensor * kv  = ggml_mul_mat(ctx, L.ckv_w, e); // [2*hd*H, T]
-            ggml_tensor * k   = ggml_view_3d(ctx, kv, dhd, dH, n_enc, dhd * es, kv->nb[1], 0);
-            k = ggml_reshape_2d(ctx, rms_norm(ctx, k, L.ck_norm, hp.dec_eps), nc, n_enc);
-            ggml_tensor * v   = ggml_view_2d(ctx, kv, nc, n_enc, kv->nb[1], (size_t) nc * es);
+            ggml_tensor * kv  = ggml_mul_mat(ctx, L.ckv_w, e); // [2*hd*H, N]
+            ggml_tensor * k   = ggml_view_3d(ctx, kv, dhd, dH, N, dhd * es, kv->nb[1], 0);
+            k = ggml_reshape_2d(ctx, rms_norm(ctx, k, L.ck_norm, hp.dec_eps), nc, N);
+            ggml_tensor * v   = ggml_view_2d(ctx, kv, nc, N, kv->nb[1], (size_t) nc * es);
 
             ggml_tensor * ck = rt.cross_k[il];
             ggml_tensor * cv = rt.cross_v[il];
-            // the same K/V into every slot of [slot, slot + n_slots) (the beams of one chunk)
-            for (int s = slot; s < slot + n_slots; ++s) {
-                ggml_build_forward_expand(g.gf, ggml_cpy(ctx, k, ggml_view_2d(ctx, ck, nc, n_enc, ck->nb[1], s * ck->nb[2])));
-                if (rt.fa_dec) {
-                    ggml_build_forward_expand(g.gf, ggml_cpy(ctx, v, ggml_view_2d(ctx, cv, nc, n_enc, cv->nb[1], s * cv->nb[2])));
-                } else {
-                    ggml_build_forward_expand(g.gf, ggml_cpy(ctx, ggml_transpose(ctx, v),
-                                                             ggml_view_2d(ctx, cv, n_enc, nc, cv->nb[1], s * cv->nb[2])));
+            for (int b = 0; b < B; ++b) {
+                const int slot  = g.chunks[b].slot;
+                const int n_enc = g.chunks[b].n_enc;
+                if (slot < 0) {
+                    continue;
+                }
+                ggml_tensor * kb = frames(k, b);
+                ggml_tensor * vb = frames(v, b);
+                // the same K/V into every slot of [slot, slot + n_slots) (the beams of one chunk)
+                for (int s = slot; s < slot + n_slots; ++s) {
+                    ggml_build_forward_expand(g.gf, ggml_cpy(ctx, kb, ggml_view_2d(ctx, ck, nc, n_enc, ck->nb[1], s * ck->nb[2])));
+                    if (rt.fa_dec) {
+                        ggml_build_forward_expand(g.gf, ggml_cpy(ctx, vb, ggml_view_2d(ctx, cv, nc, n_enc, cv->nb[1], s * cv->nb[2])));
+                    } else {
+                        ggml_build_forward_expand(g.gf, ggml_cpy(ctx, ggml_transpose(ctx, vb),
+                                                                 ggml_view_2d(ctx, cv, n_enc, nc, cv->nb[1], s * cv->nb[2])));
+                    }
                 }
             }
         }
@@ -1100,44 +1214,26 @@ static bool build_encoder(ggml_context * ctx, const t2_runtime & rt, const t2_mo
         if (defer_ctc) {
             g.ctc_hidden = h_ts;
             ggml_set_output(g.ctc_hidden);
-        } else {
+        } else if (B == 1) {
             build_ctc(ctx, model, h_ts, n_ctc_rows, g);
+        } else {
+            T2_LOG_ERROR("%s: batched chunks need a deferred CTC projection\n", __func__);
+            return false;
         }
     }
     if (align_outputs == T2_ALIGN_OUT_BOUNDARY && h_bnd) {
-        const int A   = hp.n_align_state;
-        const int sub = hp.sub_factor;
-        // encoder frames -> spectrogram frames: projection + learned sub-frame embedding
-        ggml_tensor * p = linear(ctx, h_bnd, model.aenc_w, model.aenc_b);            // [A, T_enc]
-        p = ggml_reshape_3d(ctx, p, A, 1, n_enc);
-        ggml_tensor * sf = ggml_reshape_3d(ctx, model.subframe, A, sub, 1);
-        p = ggml_add(ctx, ggml_repeat_4d(ctx, p, A, sub, n_enc, 1), sf);
-        p = ggml_reshape_2d(ctx, p, A, (int64_t) sub * n_enc);                       // [A, 8*T_enc]
-        if (p->ne[1] >= n_mel) {
-            p = ggml_view_2d(ctx, p, A, n_mel, p->nb[1], 0);
-        } else {
-            p = ggml_pad_ext(ctx, p, 0, 0, 0, (int) (n_mel - p->ne[1]), 0, 0, 0, 0);
+        for (int b = 0; b < B; ++b) {
+            auto & c = g.chunks[b];
+            c.bnd = build_boundary(ctx, model, frames(h_bnd, b), c.mel, c.n_enc, c.n_mel);
+            if (B == 1) {
+                ggml_set_name(c.bnd, "boundary_logits");
+            } else {
+                ggml_format_name(c.bnd, "boundary_logits_%d", b);
+            }
+            ggml_set_output(c.bnd);
+            ggml_build_forward_expand(g.gf, c.bnd);
         }
-        // + Conv1d(mel)
-        ggml_tensor * mp = conv1d_taps(ctx, g.mel, model.amel_w, model.amel_b, 1);   // [A, T_mel]
-        ggml_tensor * h  = ggml_add(ctx, p, mp);
-
-        for (size_t j = 0; j < model.ablk.size(); ++j) {
-            const auto & B = model.ablk[j];
-            // GroupNorm(1 group): normalize over all channels and frames
-            ggml_tensor * n = ggml_reshape_1d(ctx, ggml_cont(ctx, h), ggml_nelements(h));
-            n = ggml_norm(ctx, n, hp.gn_eps);
-            n = ggml_reshape_2d(ctx, n, A, n_mel);
-            n = ggml_add(ctx, ggml_mul(ctx, n, B.norm_w), B.norm_b);
-            n = conv1d_taps(ctx, n, B.conv_w, B.conv_b, hp.dilations[j]);
-            n = ggml_gelu_erf(ctx, n);
-            n = linear(ctx, n, B.pw_w, B.pw_b);
-            h = ggml_add(ctx, h, n);
-        }
-        g.bnd = linear(ctx, h, model.aout_w, model.aout_b); // [2, T_mel]
-        ggml_set_name(g.bnd, "boundary_logits");
-        ggml_set_output(g.bnd);
-        ggml_build_forward_expand(g.gf, g.bnd);
+        g.bnd = g.chunks[0].bnd;
     }
 
     for (auto & d : g.dumps) {
@@ -1145,6 +1241,15 @@ static bool build_encoder(ggml_context * ctx, const t2_runtime & rt, const t2_mo
         ggml_build_forward_expand(g.gf, d.second);
     }
     return true;
+}
+
+static bool build_encoder(ggml_context * ctx, const t2_runtime & rt, const t2_model & model, int n_mel,
+                          int align_outputs, int slot, int n_slots, bool dump, int n_ctc_rows, bool defer_ctc,
+                          enc_graph & g) {
+    g.chunks.assign(1, {});
+    g.chunks[0].n_mel = n_mel;
+    g.chunks[0].slot  = slot;
+    return build_encoder(ctx, rt, model, align_outputs, n_slots, dump, n_ctc_rows, defer_ctc, g);
 }
 
 bool t2_reserve_stream_encoder(t2_runtime & rt, const t2_model & model, int n_frames, int align_outputs, int & capacity) {
@@ -1256,6 +1361,119 @@ bool t2_project_ctc(t2_runtime & rt, const t2_model & model, t2_encoder_out & ou
     return true;
 }
 
+// Whether the encoder can keep the CTC input for a reduced projection after decoding.
+static bool can_select_ctc(const t2_runtime & rt, const t2_model & model, int align_outputs) {
+    return align_outputs != T2_ALIGN_OUT_NONE && !t2_dump_dir() && uses_metal(rt) && model.mapped_weights &&
+           model.ctc_w && model.ctc_b && ggml_is_contiguous(model.ctc_w) && ggml_is_contiguous(model.ctc_b) &&
+           model.ctc_b->type == GGML_TYPE_F32;
+}
+
+int t2_encoder_frames(const t2_model & model, int n_mel) {
+    int n = n_mel;
+    for (int f = model.hp.sub_factor; f > 1; f /= model.hp.sub_stride) {
+        n = (n - 1) / model.hp.sub_stride + 1;
+    }
+    return n;
+}
+
+bool t2_can_batch_encode(const t2_runtime & rt, const t2_model & model, int align_outputs) {
+    return uses_metal(rt) && rt.fa_enc && !t2_dump_dir() &&
+           (align_outputs == T2_ALIGN_OUT_NONE || can_select_ctc(rt, model, align_outputs));
+}
+
+bool t2_encode_batch(t2_runtime & rt, const t2_model & model, const std::vector<t2_encoder_chunk> & chunks,
+                     int align_outputs, int n_slots, const std::vector<t2_encoder_out *> & outs) {
+    const int64_t t_start = t2_time_us();
+    const int     B       = (int) chunks.size();
+    n_slots = std::max(1, n_slots);
+    if (B < 1 || outs.size() != chunks.size() || !t2_can_batch_encode(rt, model, align_outputs)) {
+        T2_LOG_ERROR("%s: unsupported batch\n", __func__);
+        return false;
+    }
+    for (const auto & c : chunks) {
+        if (c.slot < 0 || c.slot + n_slots > (int) rt.n_enc.size()) {
+            T2_LOG_ERROR("%s: slots %d..%d out of range\n", __func__, c.slot, c.slot + n_slots - 1);
+            return false;
+        }
+        if (t2_encoder_frames(model, c.n_frames) < t2_enc_batch_min_frames) {
+            T2_LOG_ERROR("%s: %d mel frames are too short for a batch\n", __func__, c.n_frames);
+            return false;
+        }
+    }
+
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx(
+        ggml_init({ rt.graph_meta.size(), rt.graph_meta.data(), true }), ggml_free);
+    enc_graph g;
+    for (const auto & c : chunks) {
+        g.chunks.push_back({});
+        g.chunks.back().n_mel = c.n_frames;
+        g.chunks.back().slot  = c.slot;
+    }
+    if (!build_encoder(ctx.get(), rt, model, align_outputs, n_slots, false, 0, align_outputs != T2_ALIGN_OUT_NONE, g) ||
+        !alloc_encoder_graph(rt, model, g, nullptr)) {
+        return false;
+    }
+
+    const int T = g.n_enc;
+    for (int b = 0; b < B; ++b) {
+        ggml_backend_tensor_set(g.chunks[b].mel, chunks[b].mel, 0, ggml_nbytes(g.chunks[b].mel));
+    }
+    {
+        std::vector<int32_t> pos((size_t) T * B);
+        for (size_t i = 0; i < pos.size(); ++i) {
+            pos[i] = (int32_t) (i % T);
+        }
+        ggml_backend_tensor_set(g.pos, pos.data(), 0, ggml_nbytes(g.pos));
+    }
+    if (g.kq_mask) {
+        // every query row of a chunk sees the same valid keys, padded queries included
+        const ggml_fp16_t zero = ggml_fp32_to_fp16(0.0f);
+        const ggml_fp16_t ninf = ggml_fp32_to_fp16(-INFINITY);
+        std::vector<ggml_fp16_t> mask((size_t) T * T * B);
+        std::vector<float>       keep((size_t) T * B);
+        for (int b = 0; b < B; ++b) {
+            const int n = g.chunks[b].n_enc;
+            ggml_fp16_t * row = mask.data() + (size_t) b * T * T;
+            for (int t = 0; t < T; ++t) {
+                row[t] = t < n ? zero : ninf;
+                keep[(size_t) b * T + t] = t < n ? 1.0f : 0.0f;
+            }
+            for (int q = 1; q < T; ++q) {
+                std::copy(row, row + T, row + (size_t) q * T);
+            }
+        }
+        ggml_backend_tensor_set(g.kq_mask, mask.data(), 0, ggml_nbytes(g.kq_mask));
+        ggml_backend_tensor_set(g.frame_mask, keep.data(), 0, ggml_nbytes(g.frame_mask));
+    }
+    if (ggml_backend_sched_graph_compute(rt.sched, g.gf) != GGML_STATUS_SUCCESS) {
+        T2_LOG_ERROR("%s: encoder graph compute failed\n", __func__);
+        return false;
+    }
+
+    for (int b = 0; b < B; ++b) {
+        const auto & c   = g.chunks[b];
+        auto &       out = *outs[b];
+        for (int s = c.slot; s < c.slot + n_slots; ++s) {
+            rt.n_enc[s] = c.n_enc;
+        }
+        out.n_enc = c.n_enc;
+        out.n_mel = c.n_mel;
+        out.n_ctc = 0;
+        out.ctc_logits.clear();
+        if (g.ctc_hidden) {
+            const size_t row = g.ctc_hidden->nb[1];
+            out.ctc_hidden.resize((size_t) c.n_enc * g.ctc_hidden->ne[0]);
+            ggml_backend_tensor_get(g.ctc_hidden, out.ctc_hidden.data(), (size_t) b * T * row, (size_t) c.n_enc * row);
+        } else {
+            out.ctc_hidden.clear();
+        }
+        read_tensor(c.bnd, out.bnd_logits);
+    }
+    rt.t_encode_us += t2_time_us() - t_start;
+    rt.n_encode++;
+    return true;
+}
+
 bool t2_encode(t2_runtime & rt, const t2_model & model, const float * mel, int n_frames, int align_outputs, int slot,
                int n_slots, t2_encoder_out & out, const std::function<void()> & prepare_next,
                const std::vector<int32_t> * ctc_ids, bool defer_ctc) {
@@ -1272,9 +1490,7 @@ bool t2_encode(t2_runtime & rt, const t2_model & model, const float * mel, int n
 
     // Only mapped weights can be read directly. Forced alignment can select
     // rows now. Offline transcription can retain the smaller state across decode.
-    const bool select_ctc = align_outputs != T2_ALIGN_OUT_NONE && !dump && uses_metal(rt) && model.mapped_weights &&
-                            model.ctc_w && model.ctc_b && ggml_is_contiguous(model.ctc_w) &&
-                            ggml_is_contiguous(model.ctc_b) && model.ctc_b->type == GGML_TYPE_F32;
+    const bool select_ctc = can_select_ctc(rt, model, align_outputs);
     const int n_ctc_rows = select_ctc && slot < 0 && ctc_ids && ctc_ids->size() < (size_t) model.hp.n_ctc_vocab
                          ? (int) ctc_ids->size() : 0;
     enc_graph g;

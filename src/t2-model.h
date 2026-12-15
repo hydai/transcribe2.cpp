@@ -239,6 +239,32 @@ bool t2_encode(t2_runtime & rt, const t2_model & model, const float * mel, int n
 
 bool t2_project_ctc(t2_runtime & rt, const t2_model & model, t2_encoder_out & out, const std::vector<int32_t> & ids);
 
+// encoder frames of n_mel spectrogram frames
+int t2_encoder_frames(const t2_model & model, int n_mel);
+
+// Shorter chunks are encoded alone: Metal uses matrix-vector and vector attention
+// kernels for them, which would not match their frames in a padded batch.
+constexpr int t2_enc_batch_min_frames = 32;
+// The compute buffer grows with every chunk of a batch, by about 6 MiB for 35 s
+// with Nano. Larger decoder batches are encoded in several graphs.
+constexpr int t2_enc_batch_max_chunks = 8;
+
+struct t2_encoder_chunk {
+    const float * mel      = nullptr; // [n_frames][n_mels]
+    int           n_frames = 0;
+    int           slot     = 0;       // first decoder slot of the chunk
+};
+
+// Whether t2_encode_batch can run several chunks through one encoder graph.
+// It requires Metal flash attention and, with alignment outputs, a deferred CTC projection.
+bool t2_can_batch_encode(const t2_runtime & rt, const t2_model & model, int align_outputs);
+
+// Encode the chunks in one graph, padded to the longest chunk. Each fills the cross-attention K/V of
+// slots [slot, slot + n_slots) and outs[i] like t2_encode with defer_ctc. Every chunk needs at
+// least t2_enc_batch_min_frames encoder frames.
+bool t2_encode_batch(t2_runtime & rt, const t2_model & model, const std::vector<t2_encoder_chunk> & chunks,
+                     int align_outputs, int n_slots, const std::vector<t2_encoder_out *> & outs);
+
 struct t2_decoder_step {
     ggml_tensor * ids        = nullptr; // [n_tokens * n_seq]
     ggml_tensor * pos        = nullptr; // [n_tokens * n_seq]

@@ -303,6 +303,71 @@ static bool test_stream_reservation(t2_context & ctx) {
     return true;
 }
 
+// One padded encoder graph must reproduce every chunk of separate graphs:
+// cross-attention K/V, the deferred CTC input and the boundary logits.
+static bool test_encode_batch(t2_context & ctx) {
+    auto & rt = ctx.rt;
+    auto & model = ctx.model;
+    if (!t2_can_batch_encode(rt, model, T2_ALIGN_OUT_BOUNDARY)) {
+        return true;
+    }
+    if (!t2_prepare_kv(rt, model, 3)) {
+        return false;
+    }
+    // 35, 32 and 42 encoder frames, then two chunks of the same length
+    const std::vector<std::vector<int>> batches = { { 273, 256, 330 }, { 300, 300 } };
+    for (const auto & frames : batches) {
+        const int n = (int) frames.size();
+        std::vector<std::vector<float>> mel(n);
+        std::vector<t2_encoder_chunk>   chunks(n);
+        for (int s = 0; s < n; ++s) {
+            mel[s].resize((size_t) frames[s] * model.hp.n_mels);
+            for (size_t i = 0; i < mel[s].size(); ++i) {
+                mel[s][i] = (float) ((int) ((i * 7 + 5 * s) % 41) - 20) / 16.0f;
+            }
+            chunks[s] = { mel[s].data(), frames[s], s };
+        }
+        auto cross = [&](int s, int n_enc) {
+            std::vector<uint8_t> v;
+            for (int il = 0; il < model.hp.n_dec_layer; ++il) {
+                for (auto * c : { rt.cross_k[il], rt.cross_v[il] }) {
+                    const size_t bytes = c->nb[1] * n_enc;
+                    v.resize(v.size() + bytes);
+                    ggml_backend_tensor_get(c, v.data() + v.size() - bytes, s * c->nb[2], bytes);
+                }
+            }
+            return v;
+        };
+        std::vector<t2_encoder_out> ref(n), got(n);
+        std::vector<std::vector<uint8_t>> kv(n);
+        for (int s = 0; s < n; ++s) {
+            if (!t2_encode(rt, model, mel[s].data(), frames[s], T2_ALIGN_OUT_BOUNDARY, s, 1, ref[s], {}, nullptr,
+                           true)) {
+                return false;
+            }
+            kv[s] = cross(s, ref[s].n_enc);
+        }
+        ggml_backend_buffer_clear(rt.buf_kv, 0);
+        std::vector<t2_encoder_out *> outs;
+        for (auto & o : got) {
+            outs.push_back(&o);
+        }
+        if (!t2_encode_batch(rt, model, chunks, T2_ALIGN_OUT_BOUNDARY, 1, outs)) {
+            return false;
+        }
+        for (int s = 0; s < n; ++s) {
+            if (got[s].n_enc != ref[s].n_enc || got[s].n_mel != frames[s] || rt.n_enc[s] != ref[s].n_enc ||
+                got[s].ctc_hidden.empty() || got[s].ctc_hidden != ref[s].ctc_hidden ||
+                got[s].bnd_logits.empty() || got[s].bnd_logits != ref[s].bnd_logits ||
+                cross(s, ref[s].n_enc) != kv[s]) {
+                fprintf(stderr, "Batched encoder mismatch for chunk %d of %d\n", s, n);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 static bool test_ctc_rows(t2_context & ctx) {
     const int frames = 273;
     const int vocab = ctx.model.hp.n_ctc_vocab;
@@ -425,7 +490,7 @@ int main(int argc, char ** argv) {
     }
     std::vector<std::vector<float>> reference(131);
     if (!test_kv_reorder(*ctx) || !test_stream_reservation(*ctx) || !test_ctc_rows(*ctx) ||
-        !run(*ctx, false, reference)) {
+        !test_encode_batch(*ctx) || !run(*ctx, false, reference)) {
         return 1;
     }
     // Stale rows from the reference run could conceal a missed indexed write.

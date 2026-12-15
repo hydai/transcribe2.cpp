@@ -584,6 +584,7 @@ static int run(t2_context * ctx, const t2_full_params & params, const float * sa
     ap.min_duration       = hp.min_dur_frames;
 
     std::vector<float>       feats;
+    std::vector<std::vector<float>> group_feats; // features of every chunk of a batched encoder group
     double                   word_offset_s = 0.0; // transformers offsets each chunk by its mel frames * hop
     std::vector<std::string> errors;
     const int                n_chunks = (int) chunks.size();
@@ -614,9 +615,50 @@ static int run(t2_context * ctx, const t2_full_params & params, const float * sa
             ctx->t_mel_us += t2_time_us() - t_mel;
         };
 
+        // Metal can run the chunks of a group through one encoder graph. Their
+        // features are computed first, without overlapping the GPU.
+        const bool batch_enc = !forced && n_group > 1 && t2_can_batch_encode(ctx->rt, model, align_out);
+        if (batch_enc) {
+            group_feats.resize(n_group);
+            std::vector<t2_encoder_chunk> batch;
+            std::vector<t2_encoder_out *> outs;
+            for (int b = 0; b < n_group; ++b) {
+                const auto & ch = chunks[g0 + b];
+                const int64_t t_mel = t2_time_us();
+                n_frames[b] = t2_compute_features(hp.mel, model.mel_filters.data(), model.window.data(),
+                                                  samples + ch.start, ch.end - ch.start, params.dither, n_threads,
+                                                  group_feats[b]);
+                ctx->t_mel_us += t2_time_us() - t_mel;
+                if (n_frames[b] == 0) {
+                    for (int s = 0; s < n_beams; ++s) {
+                        ctx->rt.n_enc[b * n_beams + s] = 0;
+                    }
+                } else if (t2_encoder_frames(model, n_frames[b]) < t2_enc_batch_min_frames) {
+                    if (!t2_encode(ctx->rt, model, group_feats[b].data(), n_frames[b], align_out, b * n_beams,
+                                   n_beams, enc[b], {}, nullptr, true)) {
+                        return -3;
+                    }
+                } else {
+                    batch.push_back({ group_feats[b].data(), n_frames[b], b * n_beams });
+                    outs.push_back(&enc[b]);
+                }
+            }
+            for (size_t i = 0; i < batch.size(); i += t2_enc_batch_max_chunks) {
+                const size_t n = std::min(batch.size() - i, (size_t) t2_enc_batch_max_chunks);
+                const std::vector<t2_encoder_chunk> part(batch.begin() + i, batch.begin() + i + n);
+                const std::vector<t2_encoder_out *> part_outs(outs.begin() + i, outs.begin() + i + n);
+                const bool ok = n == 1 ? t2_encode(ctx->rt, model, part[0].mel, part[0].n_frames, align_out,
+                                                   part[0].slot, n_beams, *part_outs[0], {}, nullptr, true)
+                                       : t2_encode_batch(ctx->rt, model, part, align_out, n_beams, part_outs);
+                if (!ok) {
+                    return -3;
+                }
+            }
+        }
+
         // Encode in order. The previous encoder may have already prepared
         // this chunk in the same feature buffer while the GPU was busy.
-        for (int b = 0; b < n_group; ++b) {
+        for (int b = 0; !batch_enc && b < n_group; ++b) {
             if (n_frames[b] < 0) {
                 prepare_mel(b);
             }
