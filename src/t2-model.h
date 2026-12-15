@@ -166,6 +166,10 @@ struct t2_runtime {
     ggml_backend_t              backend_cpu = nullptr;
     std::vector<ggml_backend_t> backends;
     ggml_backend_sched_t        sched       = nullptr;
+    // Metal decoder chains alternate between sched and sched_alt, each with its own event,
+    // so that one chain can compute while the CPU reads the other.
+    ggml_backend_sched_t        sched_alt   = nullptr;
+    ggml_backend_event_t        dec_events[2] = { nullptr, nullptr };
     int                         n_threads   = 4;
     bool                        flash_attn  = true;  // requested
     bool                        fa_dec      = false; // flash attention used in the decoder
@@ -181,6 +185,7 @@ struct t2_runtime {
     ggml_backend_buffer_t       buf_kv = nullptr;
     std::vector<ggml_tensor *>  cross_k, cross_v;
     std::vector<ggml_tensor *>  self_k, self_v;
+    ggml_tensor *               dec_ids     = nullptr; // [n_seq] first token IDs of a Metal decoder chain
     int                         n_audio_ctx = 0;  // capacity in encoder frames
     int                         n_text_ctx  = 0;  // capacity in decoder positions
     int                         kv_align    = 1;  // physical cache rows per attention tile
@@ -188,6 +193,7 @@ struct t2_runtime {
     std::vector<int>            n_enc;            // encoder frames in each allocated KV slot
 
     std::vector<uint8_t> graph_meta;
+    std::vector<uint8_t> graph_meta_alt; // decoder chains on sched_alt
 
     // timings (us)
     int64_t t_encode_us = 0, t_decode_us = 0, t_align_us = 0;
@@ -279,24 +285,49 @@ inline bool t2_shared_kv_reorder(const t2_runtime & rt, const t2_model & model) 
     return rt.kv_align > 1 && model.mapped_weights;
 }
 
-// The scheduler and graph_meta are shared. Only reuse this graph for consecutive
-// single-token calls in one decode loop with no other graph in between.
-struct t2_decoder_graph {
-    std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx{ nullptr, ggml_free };
-    ggml_cgraph *        gf = nullptr;
+// Consecutive decoder positions in one graph. Each step after the first embeds
+// the argmax of the previous logits.
+struct t2_decoder_chain {
     static constexpr int max_steps = 5;
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx{ nullptr, ggml_free };
+    ggml_cgraph *        gf       = nullptr;
     t2_decoder_step      steps[max_steps];
-    int                  n_steps = 0;
+    int                  n_steps  = 0;
+    int                  n_seq    = 0;
+    int                  n_past   = 0;       // position of steps[0]
+    ggml_tensor *        last_ids = nullptr; // argmax of the last logits, the first IDs of the next chain
+    bool                 pending  = false;   // submitted and not yet waited for
+};
+
+// The schedulers and graph metadata are shared. Only reuse this graph for consecutive
+// single-token calls in one decode loop with no other graph in between. While the CPU
+// checks one Metal chain, the other one can compute the next positions from the
+// predicted IDs. Destruction waits for a chain that is still running.
+struct t2_decoder_graph {
+    static constexpr int max_steps = t2_decoder_chain::max_steps;
+    t2_decoder_chain     chains[2];
+    int                  cur       = 0;         // chain with the next result
     int                  next_step = 0;
-    std::vector<int32_t> predicted; // IDs used to compute steps[next_step]
-    int                  next_pos = -1; // position of the pending result, or -1
+    std::vector<int32_t> predicted;             // IDs used to compute the next result
+    int                  next_pos  = -1;        // position of the next result, or -1
+    int                  lookahead = max_steps; // steps per chain
+    bool                 queued    = false;     // chains[cur ^ 1] continues chains[cur]
+    ggml_backend_t       backend   = nullptr;
+
+    const t2_decoder_chain & chain() const { return chains[cur]; }
+
+    t2_decoder_graph() = default;
+    t2_decoder_graph(const t2_decoder_graph &) = delete;
+    t2_decoder_graph & operator=(const t2_decoder_graph &) = delete;
+    ~t2_decoder_graph();
 };
 
 // Run the decoder on `n_seq` sequences (slots 0 .. n_seq-1) of `n_tokens` tokens each ([n_seq][n_tokens]),
 // at positions [n_past, n_past + n_tokens); returns the logits of the last token of each sequence
-// ([n_seq][n_vocab]). steps_left includes this call. Metal can compute several
-// consecutive positions, but each call still supplies its actual tokens. A
-// mismatch discards all remaining results and rewrites the current KV row.
+// ([n_seq][n_vocab]). steps_left counts the remaining calls, including this one. Metal
+// can compute up to step->lookahead positions per chain and queue the next chain, but
+// each call still supplies its actual tokens. A mismatch discards all remaining results
+// and rewrites the current KV row.
 bool t2_decode(t2_runtime & rt, const t2_model & model, const int32_t * tokens, int n_tokens, int n_past, int n_seq,
                std::vector<float> & logits, t2_decoder_graph * step = nullptr, int steps_left = 1);
 

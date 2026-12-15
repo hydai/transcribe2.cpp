@@ -188,10 +188,16 @@ int t2_greedy_decode(t2_context * ctx, const std::vector<int32_t> & prompt, int 
     std::vector<bool> done = skip;
     int n_past = (int) prompt.size();
     int n_active_seq = n_seq; // sequences in the batch: up to the last unfinished one
-    // A shrinking batch discards any pending steps. Keep multi-chunk
-    // decodes at four steps and use the extra step for a single chunk.
-    const int lookahead = n_seq == 1 ? t2_decoder_graph::max_steps : 4;
+    // A shrinking batch discards any pending steps. Without a second
+    // scheduler, keep multi-chunk decodes at four steps and use the extra
+    // step for a single chunk. With one, Metal starts each chain without
+    // waiting for the CPU, so shorter chains discard less after the end.
     t2_decoder_graph step;
+    if (rt.sched_alt) {
+        step.lookahead = n_seq == 1 ? 1 : 2;
+    } else {
+        step.lookahead = n_seq == 1 ? t2_decoder_graph::max_steps : 4;
+    }
     while (true) {
         if (dump && !done[0]) {
             dump_logits.insert(dump_logits.end(), logits.begin(), logits.begin() + n_vocab);
@@ -226,8 +232,7 @@ int t2_greedy_decode(t2_context * ctx, const std::vector<int32_t> & prompt, int 
         if (n_active_seq == 0) {
             break;
         }
-        const int steps = std::min(lookahead, max_length - n_past - 1);
-        if (!t2_decode(rt, model, input.data(), 1, n_past, n_active_seq, logits, &step, steps)) {
+        if (!t2_decode(rt, model, input.data(), 1, n_past, n_active_seq, logits, &step, max_length - n_past - 1)) {
             return -1;
         }
         ++n_past;

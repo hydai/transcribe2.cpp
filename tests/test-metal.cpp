@@ -45,7 +45,7 @@ static bool test_model_metadata(const t2_context & ctx, const char * path) {
 }
 
 static bool run(t2_context & ctx, bool reuse, std::vector<std::vector<float>> & reference,
-                bool lookahead = false, bool reorder = false) {
+                bool lookahead = false, bool reorder = false, int chain = t2_decoder_graph::max_steps) {
     auto & rt = ctx.rt;
     auto & model = ctx.model;
 
@@ -84,8 +84,10 @@ static bool run(t2_context & ctx, bool reuse, std::vector<std::vector<float>> & 
     // Exercise the 32-row tiles and the 128-row graph boundary. Drop slots
     // inside tiles, including the longest encoder sequence at position 40.
     t2_decoder_graph step;
+    step.lookahead = chain;
     std::vector<float> logits;
     int hits = 0;
+    int chained = 0; // hits served by a queued chain
     int pending = 0;
     for (int past = 0; past < (int) reference.size(); ) {
         const int n = past == 0 ? 6 : 1;
@@ -121,24 +123,35 @@ static bool run(t2_context & ctx, bool reuse, std::vector<std::vector<float>> & 
             return false;
         }
         if (lookahead && past) {
-            if (!hit) {
-                pending = std::min(remaining, t2_decoder_graph::max_steps);
-                const int rows = past + pending <= 128 ? 128 : GGML_PAD(rt.n_text_ctx, rt.kv_align);
-                for (int j = 0; j < step.n_steps; ++j) {
-                    if (!step.steps[j].mask || step.steps[j].mask->ne[0] != rows) {
+            // A miss starts a chain here. A hit after the last result of a
+            // chain continues with the chain queued behind it.
+            const auto & c = step.chain();
+            if (!hit || pending == 0) {
+                pending = std::min(remaining, chain);
+                const int align = pending > 1 ? 4 * rt.kv_align : rt.kv_align;
+                const int rows = std::min(GGML_PAD(past + pending, align), GGML_PAD(rt.n_text_ctx, rt.kv_align));
+                if (c.n_past != past || c.n_steps != pending) {
+                    fprintf(stderr, "Unexpected chain at %d: %d steps from %d\n", past, c.n_steps, c.n_past);
+                    return false;
+                }
+                for (int j = 0; j < c.n_steps; ++j) {
+                    if (!c.steps[j].mask || c.steps[j].mask->ne[0] != rows) {
                         fprintf(stderr, "Unexpected mask width at %d, step %d\n", past, j);
                         return false;
                     }
                 }
             }
             --pending;
-            if (pending != step.n_steps - step.next_step || step.next_pos != (pending ? past + 1 : -1)) {
+            const bool queued = past + pending + 1 < (int) reference.size();
+            if (pending != c.n_steps - step.next_step || step.queued != queued ||
+                step.next_pos != (pending || queued ? past + 1 : -1)) {
                 fprintf(stderr, "Unexpected lookahead state at %d\n", past);
                 return false;
             }
             hits += hit;
+            chained += hit && c.n_past == past;
         }
-        if (reuse && past && !step.gf) {
+        if (reuse && past && !step.chain().gf) {
             fprintf(stderr, "Metal did not retain the step graph\n");
             return false;
         }
@@ -158,7 +171,7 @@ static bool run(t2_context & ctx, bool reuse, std::vector<std::vector<float>> & 
         }
         past += n;
     }
-    return !lookahead || hits > 0;
+    return !lookahead || (hits > 0 && chained > 0);
 }
 
 static bool test_greedy_limits(t2_context & ctx) {
@@ -498,11 +511,17 @@ int main(int argc, char ** argv) {
     if (!run(*ctx, true, reference)) {
         return 1;
     }
-    ggml_backend_buffer_clear(ctx->rt.buf_kv, 0);
     // Limit the context to 131 positions so the last group must stop at 160 rows.
+    // Greedy decoding with a queued chain uses chains of one and two steps.
     const int capacity = ctx->rt.n_text_ctx;
     ctx->rt.n_text_ctx = (int) reference.size();
-    if (!run(*ctx, true, reference, true) || !test_greedy_limits(*ctx)) {
+    for (int chain : { t2_decoder_graph::max_steps, 1, 2 }) {
+        ggml_backend_buffer_clear(ctx->rt.buf_kv, 0);
+        if (!run(*ctx, true, reference, true, false, chain)) {
+            return 1;
+        }
+    }
+    if (!test_greedy_limits(*ctx)) {
         return 1;
     }
     ctx->rt.n_text_ctx = capacity;

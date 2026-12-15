@@ -728,6 +728,28 @@ bool t2_runtime_alloc(t2_runtime & rt, const t2_model & model, int n_seq_max) {
         return false;
     }
     rt.graph_meta.resize(ggml_tensor_overhead() * T2_MAX_NODES + ggml_graph_overhead_custom(T2_MAX_NODES, false));
+
+    // Indexed Metal decoding can queue the next chain on a second scheduler.
+    if (rt.kv_align > 1) {
+        ggml_backend_dev_t dev = ggml_backend_get_device(rt.backend_gpu);
+        for (auto & e : rt.dec_events) {
+            e = ggml_backend_event_new(dev);
+        }
+        if (rt.dec_events[0] && rt.dec_events[1]) {
+            rt.sched_alt = ggml_backend_sched_new(rt.backends.data(), nullptr, (int) rt.backends.size(), T2_MAX_NODES,
+                                                  false, true);
+        }
+        if (rt.sched_alt) {
+            rt.graph_meta_alt.resize(rt.graph_meta.size());
+        } else {
+            for (auto & e : rt.dec_events) {
+                if (e) {
+                    ggml_backend_event_free(e);
+                    e = nullptr;
+                }
+            }
+        }
+    }
     return true;
 }
 
@@ -744,6 +766,7 @@ static void free_kv(t2_runtime & rt) {
     rt.cross_v.clear();
     rt.self_k.clear();
     rt.self_v.clear();
+    rt.dec_ids = nullptr;
     rt.n_enc.clear();
 }
 
@@ -757,6 +780,9 @@ bool t2_prepare_kv(t2_runtime & rt, const t2_model & model, int n_seq) {
     if (rt.buf_kv) {
         // No graph from the previous request can be reused after growth.
         ggml_backend_sched_reset(rt.sched);
+        if (rt.sched_alt) {
+            ggml_backend_sched_reset(rt.sched_alt);
+        }
         free_kv(rt);
     }
     const auto & hp = model.hp;
@@ -785,6 +811,8 @@ bool t2_prepare_kv(t2_runtime & rt, const t2_model & model, int n_seq) {
         ggml_format_name(rt.self_k.back(), "self_k_%d", il);
         ggml_format_name(rt.self_v.back(), "self_v_%d", il);
     }
+    rt.dec_ids = ggml_new_tensor_1d(rt.ctx_kv, GGML_TYPE_I32, S);
+    ggml_set_name(rt.dec_ids, "dec_ids_next");
     ggml_backend_buffer_type_t buft =
         rt.backend_gpu ? ggml_backend_get_default_buffer_type(rt.backend_gpu) : ggml_backend_cpu_buffer_type();
     rt.buf_kv = ggml_backend_alloc_ctx_tensors_from_buft(rt.ctx_kv, buft);
@@ -807,6 +835,16 @@ void t2_runtime_free(t2_runtime & rt) {
     if (rt.sched) {
         ggml_backend_sched_free(rt.sched);
         rt.sched = nullptr;
+    }
+    if (rt.sched_alt) {
+        ggml_backend_sched_free(rt.sched_alt);
+        rt.sched_alt = nullptr;
+    }
+    for (auto & e : rt.dec_events) {
+        if (e) {
+            ggml_backend_event_free(e);
+            e = nullptr;
+        }
     }
     free_kv(rt);
     for (ggml_backend_t b : rt.backends) {
@@ -1557,7 +1595,7 @@ bool t2_encode(t2_runtime & rt, const t2_model & model, const float * mel, int n
 
 static void build_decoder(ggml_context * ctx, const t2_runtime & rt, const t2_model & model, int n_tokens, int n_past,
                           int n_seq, int n_kv, bool indexed, ggml_cgraph * gf, t2_decoder_step & g,
-                          const t2_decoder_step * prev = nullptr) {
+                          const t2_decoder_step * prev = nullptr, ggml_tensor * ids = nullptr) {
     const auto & hp    = model.hp;
     const int    hd    = hp.dec_head_dim;
     const int    H     = hp.n_dec_head;
@@ -1583,6 +1621,8 @@ static void build_decoder(ggml_context * ctx, const t2_runtime & rt, const t2_mo
         ggml_tensor * idx = ggml_cast(ctx, ggml_argmax(ctx, prev->logits), GGML_TYPE_F32);
         g.ids = ggml_cast(ctx, ggml_clamp(ctx, idx, 0, hp.n_vocab - 1), GGML_TYPE_I32);
         ggml_set_output(g.ids);
+    } else if (ids) {
+        g.ids = ids;
     } else {
         g.ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, nt);
         ggml_set_name(g.ids, "dec_ids");
@@ -1742,6 +1782,66 @@ static void set_decoder_inputs(const t2_runtime & rt, const t2_decoder_step & g,
     }
 }
 
+t2_decoder_graph::~t2_decoder_graph() {
+    if (backend && (chains[0].pending || chains[1].pending)) {
+        ggml_backend_synchronize(backend);
+    }
+}
+
+// Build the graph of `count` steps from n_past, unless the chain already has
+// one of the same shape, and set its position and mask inputs. Chain `which`
+// uses sched or sched_alt.
+static bool prepare_chain(t2_runtime & rt, const t2_model & model, t2_decoder_chain & c, int which, int n_tokens,
+                          int n_past, int n_seq, int count, bool indexed) {
+    ggml_backend_sched_t sched = which ? rt.sched_alt : rt.sched;
+    auto &               meta  = which ? rt.graph_meta_alt : rt.graph_meta;
+    // Reuse a multi-step Metal graph across four KV tiles. Size every
+    // step for the last write and mask future rows until they are used.
+    const int align = count > 1 ? 4 * rt.kv_align : rt.kv_align;
+    const int n_kv  = std::min(GGML_PAD(n_past + n_tokens + count - 1, align), GGML_PAD(rt.n_text_ctx, rt.kv_align));
+    if (!c.gf || c.n_steps != count || c.n_seq != n_seq || !c.steps[0].mask || c.steps[0].mask->ne[0] != n_kv) {
+        ggml_backend_sched_reset(sched);
+        c = {};
+        c.ctx.reset(ggml_init({ meta.size(), meta.data(), true }));
+        ggml_context * ctx = c.ctx.get();
+        c.gf      = ggml_new_graph_custom(ctx, T2_MAX_NODES, false);
+        c.n_steps = count;
+        c.n_seq   = n_seq;
+        // Indexed chains start from the runtime IDs, where each chain leaves
+        // the argmax of its last step for the next one.
+        ggml_tensor * ids = indexed ? ggml_view_1d(ctx, rt.dec_ids, n_seq, 0) : nullptr;
+        for (int i = 0; i < count; ++i) {
+            build_decoder(ctx, rt, model, n_tokens, n_past + i, n_seq, n_kv, indexed, c.gf, c.steps[i],
+                          i ? &c.steps[i - 1] : nullptr, ids);
+        }
+        if (indexed) {
+            ggml_tensor * idx = ggml_cast(ctx, ggml_argmax(ctx, c.steps[count - 1].logits), GGML_TYPE_F32);
+            c.last_ids = ggml_cast(ctx, ggml_clamp(ctx, idx, 0, model.hp.n_vocab - 1), GGML_TYPE_I32);
+            ggml_set_output(c.last_ids);
+            ggml_build_forward_expand(c.gf, ggml_cpy(ctx, c.last_ids, ids));
+            // The scheduler would copy CPU inputs only after waiting for every
+            // queued graph. Allocate them in the Metal buffer instead.
+            for (int i = 0; i < count; ++i) {
+                for (ggml_tensor * t : { c.steps[i].pos, c.steps[i].mask, c.steps[i].cross_mask }) {
+                    if (t && (t->flags & GGML_TENSOR_FLAG_INPUT)) {
+                        ggml_backend_sched_set_tensor_backend(sched, t, rt.backend_gpu);
+                    }
+                }
+            }
+        }
+        if (!ggml_backend_sched_alloc_graph(sched, c.gf)) {
+            T2_LOG_ERROR("%s: failed to allocate the decoder graph\n", __func__);
+            c = {};
+            return false;
+        }
+    }
+    c.n_past = n_past;
+    for (int i = 0; i < count; ++i) {
+        set_decoder_inputs(rt, c.steps[i], n_tokens, n_past + i, n_seq, i == 0);
+    }
+    return true;
+}
+
 bool t2_decode(t2_runtime & rt, const t2_model & model, const int32_t * tokens, int n_tokens, int n_past, int n_seq,
                std::vector<float> & logits, t2_decoder_graph * step, int steps_left) {
     const int64_t t_start = t2_time_us();
@@ -1754,58 +1854,106 @@ bool t2_decode(t2_runtime & rt, const t2_model & model, const int32_t * tokens, 
         return false;
     }
 
-    const bool indexed = step && n_tokens == 1 && rt.kv_align > 1;
+    const bool indexed   = step && n_tokens == 1 && rt.kv_align > 1;
+    const bool multi     = indexed && model.hp.n_vocab <= (1 << 24); // exact argmax indices
+    const bool pipelined = multi && rt.sched_alt;
     t2_decoder_graph local;
     auto & g = indexed ? *step : local;
+    auto sched_of = [&](int which) { return which ? rt.sched_alt : rt.sched; };
+    // Wait for a chain. Use its event only while a later chain is queued.
+    auto wait = [&](int which) {
+        auto & c = g.chains[which];
+        if (!c.pending) {
+            return;
+        }
+        if (g.chains[which ^ 1].pending) {
+            ggml_backend_event_synchronize(rt.dec_events[which]);
+        } else {
+            ggml_backend_synchronize(rt.backend_gpu);
+        }
+        c.pending = false;
+    };
+    auto submit = [&](int which) {
+        auto & c = g.chains[which];
+        if (ggml_backend_sched_graph_compute_async(sched_of(which), c.gf) != GGML_STATUS_SUCCESS) {
+            T2_LOG_ERROR("%s: decoder graph compute failed\n", __func__);
+            return false;
+        }
+        ggml_backend_event_record(rt.dec_events[which], rt.backend_gpu);
+        c.pending = true;
+        g.backend = rt.backend_gpu;
+        return true;
+    };
+    // Queue the chain that follows chains[g.cur], given the calls left after it.
+    auto queue_next = [&](int left) {
+        const auto & c = g.chains[g.cur];
+        const int    p = c.n_past + c.n_steps;
+        g.queued = false;
+        if (!pipelined || left < 1 || p >= rt.n_text_ctx) {
+            return true;
+        }
+        const int which = g.cur ^ 1;
+        const int count = std::min({ g.lookahead, left, rt.n_text_ctx - p });
+        if (!prepare_chain(rt, model, g.chains[which], which, 1, p, n_seq, count, true) || !submit(which)) {
+            return false;
+        }
+        g.queued = true;
+        return true;
+    };
+
     // Each result depends on the entire preceding chain. On a miss, start
     // over here. Later KV rows stay masked until they are overwritten.
     const bool hit = g.next_pos == n_past && (int) g.predicted.size() == n_seq &&
                      std::equal(g.predicted.begin(), g.predicted.end(), tokens);
-    const int current = hit ? g.next_step : 0;
-    if (!hit) {
-        const int count = indexed && steps_left > 1 && model.hp.n_vocab <= (1 << 24)
-            ? std::min({ t2_decoder_graph::max_steps, steps_left, rt.n_text_ctx - n_past })
-            : 1;
-        // Reuse a multi-step Metal graph across four KV tiles. Size every
-        // step for the last write and mask future rows until they are used.
-        const int align = count > 1 ? 4 * rt.kv_align : rt.kv_align;
-        const int n_kv = std::min(GGML_PAD(n_past + n_tokens + count - 1, align),
-                                  GGML_PAD(rt.n_text_ctx, rt.kv_align));
-        if (!g.gf || g.n_steps != count || g.steps[0].ids->ne[0] != n_seq ||
-            !g.steps[0].mask || g.steps[0].mask->ne[0] != n_kv) {
-            ggml_backend_sched_reset(rt.sched);
-            g = {};
-            g.ctx.reset(ggml_init({ rt.graph_meta.size(), rt.graph_meta.data(), true }));
-            g.gf = ggml_new_graph_custom(g.ctx.get(), T2_MAX_NODES, false);
-            g.n_steps = count;
-            for (int i = 0; i < count; ++i) {
-                build_decoder(g.ctx.get(), rt, model, n_tokens, n_past + i, n_seq, n_kv, indexed, g.gf,
-                              g.steps[i], i ? &g.steps[i - 1] : nullptr);
-            }
-            if (!ggml_backend_sched_alloc_graph(rt.sched, g.gf)) {
-                T2_LOG_ERROR("%s: failed to allocate the decoder graph\n", __func__);
+    int current = 0;
+    if (hit && g.next_step < g.chains[g.cur].n_steps) {
+        current = g.next_step;
+    } else if (hit) {
+        // The queued chain started from the predicted IDs. Queue the one
+        // after it before waiting, so that Metal does not run dry.
+        g.cur ^= 1;
+        if (!queue_next(steps_left - g.chains[g.cur].n_steps)) {
+            return false;
+        }
+        wait(g.cur);
+    } else {
+        if (g.chains[0].pending || g.chains[1].pending) {
+            ggml_backend_synchronize(rt.backend_gpu);
+            g.chains[0].pending = g.chains[1].pending = false;
+        }
+        g.queued = false;
+        const int count = multi && steps_left > 1 ? std::min({ g.lookahead, steps_left, rt.n_text_ctx - n_past }) : 1;
+        auto &    c     = g.chains[g.cur];
+        if (!prepare_chain(rt, model, c, g.cur, n_tokens, n_past, n_seq, count, indexed)) {
+            return false;
+        }
+        if (indexed) {
+            ggml_backend_tensor_set(rt.dec_ids, tokens, 0, sizeof(int32_t) * n_seq);
+        } else {
+            ggml_backend_tensor_set(c.steps[0].ids, tokens, 0, ggml_nbytes(c.steps[0].ids));
+        }
+        if (pipelined && steps_left > count && n_past + count < rt.n_text_ctx) {
+            if (!submit(g.cur) || !queue_next(steps_left - count)) {
                 return false;
             }
-        }
-        ggml_backend_tensor_set(g.steps[0].ids, tokens, 0, ggml_nbytes(g.steps[0].ids));
-        for (int i = 0; i < count; ++i) {
-            set_decoder_inputs(rt, g.steps[i], n_tokens, n_past + i, n_seq, i == 0);
-        }
-        if (ggml_backend_sched_graph_compute(rt.sched, g.gf) != GGML_STATUS_SUCCESS) {
+            wait(g.cur);
+        } else if (ggml_backend_sched_graph_compute(sched_of(g.cur), c.gf) != GGML_STATUS_SUCCESS) {
             T2_LOG_ERROR("%s: decoder graph compute failed\n", __func__);
             return false;
         }
     }
+
+    const auto & c = g.chains[g.cur];
     g.next_step = current + 1;
-    g.next_pos = -1;
-    if (g.next_step < g.n_steps) {
-        const auto * ids = g.steps[g.next_step].ids;
+    g.next_pos  = -1;
+    const ggml_tensor * next = g.next_step < c.n_steps ? c.steps[g.next_step].ids : g.queued ? c.last_ids : nullptr;
+    if (next) {
         g.predicted.resize(n_seq);
-        ggml_backend_tensor_get(ids, g.predicted.data(), 0, ggml_nbytes(ids));
+        ggml_backend_tensor_get(next, g.predicted.data(), 0, sizeof(int32_t) * n_seq);
         g.next_pos = n_past + 1;
     }
     logits.resize((size_t) model.hp.n_vocab * n_seq);
-    ggml_backend_tensor_get(g.steps[current].logits, logits.data(), 0, logits.size() * sizeof(float));
+    ggml_backend_tensor_get(c.steps[current].logits, logits.data(), 0, logits.size() * sizeof(float));
 
     rt.t_decode_us += t2_time_us() - t_start;
     rt.n_decode++;
