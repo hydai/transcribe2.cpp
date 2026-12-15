@@ -85,6 +85,7 @@ struct t2_enc_layer {
     ggml_tensor * qkv_w = nullptr;                    // [D, 3D]
     ggml_tensor * o_w = nullptr, * o_b = nullptr;
     ggml_tensor * q_norm = nullptr, * k_norm = nullptr;
+    ggml_tensor * qk_norm = nullptr;                  // [hd, 2H]: q_norm per q head, then k_norm (derived)
 
     ggml_tensor * conv_norm = nullptr;
     ggml_tensor * pw1_w = nullptr, * pw1_b = nullptr;
@@ -97,6 +98,7 @@ struct t2_dec_layer {
     ggml_tensor * qkv_w      = nullptr; // [D, hd*(H + 2*Hkv)]
     ggml_tensor * o_w        = nullptr;
     ggml_tensor * q_norm     = nullptr, * k_norm = nullptr;
+    ggml_tensor * qk_norm    = nullptr; // [hd, H + Hkv]: q_norm per q head, then k_norm (derived)
 
     ggml_tensor * cross_norm = nullptr;
     ggml_tensor * cq_w       = nullptr;
@@ -152,6 +154,10 @@ struct t2_model {
     ggml_backend_buffer_t buf_w = nullptr;
     std::shared_ptr<void> mapped_weights; // keep the GGUF mapping alive until buf_w is released
     std::map<std::string, ggml_tensor *> tensors;
+
+    // weights derived at load time, not part of the GGUF file
+    ggml_context *        ctx_aux = nullptr;
+    ggml_backend_buffer_t buf_aux = nullptr;
 };
 
 // backends, scheduler and the persistent decoder caches

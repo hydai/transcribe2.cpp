@@ -257,6 +257,61 @@ static ggml_backend_buffer_t bind_metal_weights(void * base, size_t size, gguf_c
 }
 #endif
 
+// q and k are adjacent in the fused qkv output. Repeat their per-head norm
+// weights into one [hd, n_q + n_k] tensor, so that a single RMSNorm and RoPE
+// cover both. Each row is still normalized and rotated on its own.
+static bool concat_qk_norm(ggml_context * ctx, ggml_tensor * q_norm, ggml_tensor * k_norm, int n_q, int n_k,
+                           ggml_tensor *& out, std::vector<std::pair<ggml_tensor *, std::vector<float>>> & data) {
+    const int64_t hd = q_norm->ne[0];
+    if (q_norm->type != GGML_TYPE_F32 || k_norm->type != GGML_TYPE_F32 || !ggml_is_contiguous(q_norm) ||
+        !ggml_is_contiguous(k_norm) || ggml_nelements(q_norm) != hd || ggml_nelements(k_norm) != hd) {
+        return false;
+    }
+    std::vector<float> q(hd), k(hd), w;
+    ggml_backend_tensor_get(q_norm, q.data(), 0, ggml_nbytes(q_norm));
+    ggml_backend_tensor_get(k_norm, k.data(), 0, ggml_nbytes(k_norm));
+    w.reserve((size_t) hd * (n_q + n_k));
+    for (int h = 0; h < n_q + n_k; ++h) {
+        const auto & src = h < n_q ? q : k;
+        w.insert(w.end(), src.begin(), src.end());
+    }
+    out = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hd, n_q + n_k);
+    data.emplace_back(out, std::move(w));
+    return true;
+}
+
+static void build_qk_norms(t2_model & model, ggml_backend_buffer_type_t buft) {
+    const auto & hp = model.hp;
+    ggml_init_params ip = { ggml_tensor_overhead() * (size_t) (hp.n_enc_layer + hp.n_dec_layer), nullptr, true };
+    model.ctx_aux = ggml_init(ip);
+    std::vector<std::pair<ggml_tensor *, std::vector<float>>> data;
+    bool ok = model.ctx_aux != nullptr;
+    for (auto & L : model.enc) {
+        ok = ok && concat_qk_norm(model.ctx_aux, L.q_norm, L.k_norm, hp.n_enc_head, hp.n_enc_head, L.qk_norm, data);
+    }
+    for (auto & L : model.dec) {
+        ok = ok && concat_qk_norm(model.ctx_aux, L.q_norm, L.k_norm, hp.n_dec_head, hp.n_dec_head_kv, L.qk_norm, data);
+    }
+    if (ok) {
+        model.buf_aux = ggml_backend_alloc_ctx_tensors_from_buft(model.ctx_aux, buft);
+        ok = model.buf_aux != nullptr;
+    }
+    if (!ok) {
+        // keep the separate per-tensor path
+        for (auto & L : model.enc) L.qk_norm = nullptr;
+        for (auto & L : model.dec) L.qk_norm = nullptr;
+        if (model.ctx_aux) {
+            ggml_free(model.ctx_aux);
+            model.ctx_aux = nullptr;
+        }
+        return;
+    }
+    ggml_backend_buffer_set_usage(model.buf_aux, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    for (auto & d : data) {
+        ggml_backend_tensor_set(d.first, d.second.data(), 0, ggml_nbytes(d.first));
+    }
+}
+
 bool t2_model_load(const std::string & path, t2_model & model, t2_vocab & vocab, ggml_backend_buffer_type_t buft) {
     const int64_t t_start = t2_time_us();
 
@@ -571,6 +626,8 @@ bool t2_model_load(const std::string & path, t2_model & model, t2_vocab & vocab,
         }
     }
 
+    build_qk_norms(model, buft);
+
     // feature-extractor constants are used on the CPU
     if (t_mel->type != GGML_TYPE_F32 || t_win->type != GGML_TYPE_F32 || t_mel->ne[0] != hp.mel.n_fft / 2 + 1 ||
         t_mel->ne[1] != hp.n_mels || t_win->ne[0] != hp.mel.win_length) {
@@ -592,6 +649,14 @@ bool t2_model_load(const std::string & path, t2_model & model, t2_vocab & vocab,
 }
 
 void t2_model_free(t2_model & model) {
+    if (model.buf_aux) {
+        ggml_backend_buffer_free(model.buf_aux);
+        model.buf_aux = nullptr;
+    }
+    if (model.ctx_aux) {
+        ggml_free(model.ctx_aux);
+        model.ctx_aux = nullptr;
+    }
     if (model.buf_w) {
         ggml_backend_buffer_free(model.buf_w);
         model.buf_w = nullptr;
@@ -933,15 +998,27 @@ static bool build_encoder(ggml_context * ctx, const t2_runtime & rt, const t2_mo
         // self-attention: per-head q/k RMSNorm, then RoPE (NeoX), bidirectional
         h = rms_norm(ctx, x, L.attn_norm, eps);
         ggml_tensor * qkv = ggml_mul_mat(ctx, L.qkv_w, h); // [3D, T]
-        ggml_tensor * q = ggml_view_3d(ctx, qkv, hd, H, n_enc, hd * es, qkv->nb[1], 0);
-        ggml_tensor * k = ggml_view_3d(ctx, qkv, hd, H, n_enc, hd * es, qkv->nb[1], (size_t) D * es);
+        ggml_tensor * q = nullptr;
+        ggml_tensor * k = nullptr;
         ggml_tensor * v = ggml_view_3d(ctx, qkv, hd, H, n_enc, hd * es, qkv->nb[1], (size_t) 2 * D * es);
-        q = rms_norm(ctx, q, L.q_norm, eps);
-        k = rms_norm(ctx, k, L.k_norm, eps);
-        q = ggml_rope_ext(ctx, q, g.pos, nullptr, hd, GGML_ROPE_TYPE_NEOX, 0, hp.enc_rope_base, 1.0f, 0.0f, 1.0f,
-                          0.0f, 0.0f);
-        k = ggml_rope_ext(ctx, k, g.pos, nullptr, hd, GGML_ROPE_TYPE_NEOX, 0, hp.enc_rope_base, 1.0f, 0.0f, 1.0f,
-                          0.0f, 0.0f);
+        if (L.qk_norm) {
+            // q and k heads together: [hd, 2H, T]
+            ggml_tensor * qk = ggml_view_3d(ctx, qkv, hd, 2 * H, n_enc, hd * es, qkv->nb[1], 0);
+            qk = rms_norm(ctx, qk, L.qk_norm, eps);
+            qk = ggml_rope_ext(ctx, qk, g.pos, nullptr, hd, GGML_ROPE_TYPE_NEOX, 0, hp.enc_rope_base, 1.0f, 0.0f,
+                               1.0f, 0.0f, 0.0f);
+            q = ggml_view_3d(ctx, qk, hd, H, n_enc, qk->nb[1], qk->nb[2], 0);
+            k = ggml_view_3d(ctx, qk, hd, H, n_enc, qk->nb[1], qk->nb[2], (size_t) H * qk->nb[1]);
+        } else {
+            q = ggml_view_3d(ctx, qkv, hd, H, n_enc, hd * es, qkv->nb[1], 0);
+            k = ggml_view_3d(ctx, qkv, hd, H, n_enc, hd * es, qkv->nb[1], (size_t) D * es);
+            q = rms_norm(ctx, q, L.q_norm, eps);
+            k = rms_norm(ctx, k, L.k_norm, eps);
+            q = ggml_rope_ext(ctx, q, g.pos, nullptr, hd, GGML_ROPE_TYPE_NEOX, 0, hp.enc_rope_base, 1.0f, 0.0f, 1.0f,
+                              0.0f, 0.0f);
+            k = ggml_rope_ext(ctx, k, g.pos, nullptr, hd, GGML_ROPE_TYPE_NEOX, 0, hp.enc_rope_base, 1.0f, 0.0f, 1.0f,
+                              0.0f, 0.0f);
+        }
         ggml_tensor * Q = ggml_permute(ctx, q, 0, 2, 1, 3); // [hd, T, H]
         ggml_tensor * K = ggml_permute(ctx, k, 0, 2, 1, 3); // [hd, T, H]
         ggml_tensor * V = rt.fa_enc ? ggml_permute(ctx, v, 0, 2, 1, 3)                    // [hd, T, H]
@@ -1323,16 +1400,31 @@ static void build_decoder(ggml_context * ctx, const t2_runtime & rt, const t2_mo
         {
             ggml_tensor * h   = rms_norm(ctx, x, L.attn_norm, eps);
             ggml_tensor * qkv = ggml_mul_mat(ctx, L.qkv_w, h); // [hd*(H + 2*Hkv), nt]
-            ggml_tensor * q = ggml_view_3d(ctx, qkv, hd, H, nt, hd * es, qkv->nb[1], 0);
-            ggml_tensor * k = ggml_view_3d(ctx, qkv, hd, Hkv, nt, hd * es, qkv->nb[1], (size_t) hd * H * es);
             ggml_tensor * v = ggml_view_3d(ctx, qkv, hd * Hkv, n_tokens, n_seq, qkv->nb[1], qkv->nb[1] * n_tokens,
                                            (size_t) hd * (H + Hkv) * es);
-            q = rms_norm(ctx, q, L.q_norm, eps);
-            k = rms_norm(ctx, k, L.k_norm, eps);
-            q = ggml_rope_ext(ctx, q, g.pos, nullptr, hd, GGML_ROPE_TYPE_NEOX, 0, hp.dec_rope_base, 1.0f, 0.0f, 1.0f,
-                              0.0f, 0.0f);
-            k = ggml_rope_ext(ctx, k, g.pos, nullptr, hd, GGML_ROPE_TYPE_NEOX, 0, hp.dec_rope_base, 1.0f, 0.0f, 1.0f,
-                              0.0f, 0.0f);
+            ggml_tensor * Q = nullptr; // [hd, H, n_tokens, n_seq]
+            ggml_tensor * k = nullptr; // [hd*Hkv, n_tokens, n_seq]
+            if (L.qk_norm) {
+                // q and k heads together: [hd, H + Hkv, nt]
+                ggml_tensor * qk = ggml_view_3d(ctx, qkv, hd, H + Hkv, nt, hd * es, qkv->nb[1], 0);
+                qk = rms_norm(ctx, qk, L.qk_norm, eps);
+                qk = ggml_rope_ext(ctx, qk, g.pos, nullptr, hd, GGML_ROPE_TYPE_NEOX, 0, hp.dec_rope_base, 1.0f, 0.0f,
+                                   1.0f, 0.0f, 0.0f);
+                Q = ggml_view_4d(ctx, qk, hd, H, n_tokens, n_seq, qk->nb[1], qk->nb[2], qk->nb[2] * n_tokens, 0);
+                k = ggml_view_3d(ctx, qk, hd * Hkv, n_tokens, n_seq, qk->nb[2], qk->nb[2] * n_tokens,
+                                 (size_t) H * qk->nb[1]);
+            } else {
+                ggml_tensor * q = ggml_view_3d(ctx, qkv, hd, H, nt, hd * es, qkv->nb[1], 0);
+                k = ggml_view_3d(ctx, qkv, hd, Hkv, nt, hd * es, qkv->nb[1], (size_t) hd * H * es);
+                q = rms_norm(ctx, q, L.q_norm, eps);
+                k = rms_norm(ctx, k, L.k_norm, eps);
+                q = ggml_rope_ext(ctx, q, g.pos, nullptr, hd, GGML_ROPE_TYPE_NEOX, 0, hp.dec_rope_base, 1.0f, 0.0f,
+                                  1.0f, 0.0f, 0.0f);
+                k = ggml_rope_ext(ctx, k, g.pos, nullptr, hd, GGML_ROPE_TYPE_NEOX, 0, hp.dec_rope_base, 1.0f, 0.0f,
+                                  1.0f, 0.0f, 0.0f);
+                Q = ggml_reshape_4d(ctx, q, hd, H, n_tokens, n_seq);
+                k = ggml_reshape_3d(ctx, k, hd * Hkv, n_tokens, n_seq);
+            }
 
             ggml_tensor * kc = rt.self_k[il];
             ggml_tensor * vc = rt.self_v[il];
@@ -1341,7 +1433,7 @@ static void build_decoder(ggml_context * ctx, const t2_runtime & rt, const t2_mo
                                                  cache->nb[1], cache->nb[2], indexed ? 0 : (size_t) n_past * cache->nb[1]);
                 ggml_build_forward_expand(gf, indexed ? ggml_set_rows(ctx, dst, src, rows) : ggml_cpy(ctx, src, dst));
             };
-            write_cache(kc, ggml_reshape_3d(ctx, k, hd * Hkv, n_tokens, n_seq));
+            write_cache(kc, k);
             if (fa) {
                 write_cache(vc, v);
             } else {
@@ -1356,8 +1448,7 @@ static void build_decoder(ggml_context * ctx, const t2_runtime & rt, const t2_mo
                                                 (size_t) hd * ggml_element_size(vc), vc->nb[2], 0)
                                  : ggml_view_4d(ctx, vc, n_kv, hd, Hkv, n_seq, vc->nb[1], (size_t) hd * vc->nb[1],
                                                 vc->nb[2], 0);
-            ggml_tensor * Q = ggml_permute(ctx, ggml_reshape_4d(ctx, q, hd, H, n_tokens, n_seq), 0, 2, 1, 3);
-            ggml_tensor * a = attention(ctx, Q, K, V, g.mask, scale, fa);
+            ggml_tensor * a = attention(ctx, ggml_permute(ctx, Q, 0, 2, 1, 3), K, V, g.mask, scale, fa);
             x = ggml_add(ctx, x, ggml_mul_mat(ctx, L.o_w, a));
         }
 
